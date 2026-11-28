@@ -21,6 +21,7 @@ See UPSTREAM.md for differences.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 from urllib.parse import urlparse
 
@@ -32,6 +33,7 @@ from opentelemetry.util.genai.types import (
     ToolCallRequestPart,
     ToolCallResponsePart,
 )
+from opentelemetry.util.genai.utils import gen_ai_json_dumps
 
 PROVIDER = "dashscope"
 _MISSING = object()
@@ -165,7 +167,15 @@ def tool_definitions(tools: Any) -> list[FunctionToolDefinition] | None:
         if function:
             out.append(FunctionToolDefinition(name=safe_get(function, "name") or "", description=safe_get(function, "description"),
                                               parameters=safe_get(function, "parameters")))
-    return out or None
+    if not out:
+        return None
+    try:
+        # util-genai serializes the definitions together with usage and messages at the end of the span; an
+        # unserializable value would lose all of them, so leave the definitions out instead.
+        gen_ai_json_dumps([dataclasses.asdict(d) for d in out])
+    except Exception:  # noqa: BLE001
+        return None
+    return out
 
 
 def apply_request(invocation: Any, call_kwargs: dict) -> None:

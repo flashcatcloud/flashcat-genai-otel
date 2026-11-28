@@ -268,3 +268,16 @@ def test_generation_tool_definitions_follow_content_capture(spans, monkeypatch):
     a = _one(exporter).attributes
     assert "gen_ai.tool.definitions" not in a and "gen_ai.input.messages" not in a
     assert a["gen_ai.request.temperature"] == 0.2  # request parameters do not depend on content capture
+
+
+
+def test_unserializable_tool_definitions_are_left_out():
+    """The DashScope SDK itself rejects such values in a request, so this guards the conversion only: util-genai writes
+    the definitions together with usage and messages, and an unserializable value would lose all of them."""
+    from flashcat.instrumentation.dashscope import _utils as u
+
+    good = {"type": "function", "function": {"name": "lookup_order", "description": "x", "parameters": {"type": "object"}}}
+    bad = {"type": "function", "function": {"name": "lookup_order", "description": "x",
+                                            "parameters": {"type": "string", "enum": {"a", "b"}}}}
+    assert [d.name for d in u.tool_definitions([good])] == ["lookup_order"]
+    assert u.tool_definitions([good, bad]) is None
