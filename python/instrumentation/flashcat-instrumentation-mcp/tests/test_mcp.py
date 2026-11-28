@@ -142,17 +142,22 @@ async def test_truncated_arguments_and_result(exporter):
         """Return a short answer."""
         return "pong"
 
-    await _call(app, "fetch", {"text": "x" * 40_000})
+    from flashcat.instrumentation.mcp import _result_text
+
+    result = await _call(app, "fetch", {"text": "x" * 40_000})
     await _call(app, "ping", {"text": "hi"})
     args_len = len(json.dumps({"text": "x" * 40_000}, ensure_ascii=False))
+    result_len = _result_text(result)[1]  # code points of what the instrumentation serializes
+    assert result_len >= 50_000
     fetch_spans = [s for s in exporter.get_finished_spans() if s.name == "tools/call fetch"]
     assert len(fetch_spans) == 2
     for s in fetch_spans:
         a = s.attributes
         assert a["flashcat.content.input_chars"] == args_len
-        assert a["flashcat.content.output_chars"] >= 50_000
+        assert a["flashcat.content.output_chars"] == result_len
         assert a["flashcat.content_truncated"] is True
         assert a["gen_ai.tool.call.result"].endswith("…[truncated]") and len(a["gen_ai.tool.call.result"]) == 32768 + 12
-    for s in exporter.get_finished_spans():
-        if s.name == "tools/call ping":
-            assert not {"flashcat.content.input_chars", "flashcat.content.output_chars", "flashcat.content_truncated"} & set(s.attributes)
+    ping_spans = [s for s in exporter.get_finished_spans() if s.name == "tools/call ping"]
+    assert len(ping_spans) == 2
+    for s in ping_spans:
+        assert not {"flashcat.content.input_chars", "flashcat.content.output_chars", "flashcat.content_truncated"} & set(s.attributes)
