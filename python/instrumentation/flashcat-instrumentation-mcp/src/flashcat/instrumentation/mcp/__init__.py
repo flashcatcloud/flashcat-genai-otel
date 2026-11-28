@@ -51,19 +51,30 @@ _SERVER_MODULE = "mcp.server.lowlevel.server"
 _MAX_SERIALIZED = 32 * 1024
 _PROPAGATOR = TraceContextTextMapPropagator()
 _WRAPPED = "_flashcat_mcp_wrapped"
+# Written only when serialization truncates, same as the flashcat-genai-otel semantic API (contract §4).
+_CHARS_ATTR = {"gen_ai.tool.call.arguments": "flashcat.content.input_chars", "gen_ai.tool.call.result": "flashcat.content.output_chars"}
 
 
-def _serialize(value: Any) -> str:
+def _serialize(value: Any) -> tuple[str, int | None]:
+    """Return (text, length before truncation in code points, or None when not truncated)."""
     try:
         if hasattr(value, "model_dump"):
             value = value.model_dump(mode="json", by_alias=True, exclude_none=True)
         s = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=repr)
     except Exception:  # noqa: BLE001
         s = repr(value)
-    return s[:_MAX_SERIALIZED] + "…[truncated]" if len(s) > _MAX_SERIALIZED else s
+    return (s[:_MAX_SERIALIZED] + "…[truncated]", len(s)) if len(s) > _MAX_SERIALIZED else (s, None)
 
 
-def _result_text(result: Any) -> str:
+def _set_content(span, key: str, serialized: tuple[str, int | None]) -> None:
+    text, original = serialized
+    span.set_attribute(key, text)
+    if original is not None:
+        span.set_attribute(_CHARS_ATTR[key], original)
+        span.set_attribute("flashcat.content_truncated", True)
+
+
+def _result_text(result: Any) -> tuple[str, int | None]:
     """Prefer the structured CallToolResult, then joined text blocks, then serialization of the whole result."""
     structured = getattr(result, "structuredContent", None)
     if structured is not None:
@@ -101,7 +112,7 @@ def _finish(span, result: Any, content: bool) -> None:
     """Set error.type=tool_error and status ERROR when a tool returns isError, matching MCP 2.x."""
     try:
         if content:
-            span.set_attribute("gen_ai.tool.call.result", _result_text(result))
+            _set_content(span, "gen_ai.tool.call.result", _result_text(result))
         if getattr(result, "isError", None) is True:
             span.set_attribute("error.type", "tool_error")
             span.set_status(StatusCode.ERROR)
@@ -118,7 +129,7 @@ def _client_call_tool(tracer, handler: TelemetryHandler, supports_meta: bool):
             span = tracer.start_span(_span_name(name), kind=SpanKind.CLIENT, attributes=_attributes(name))
             content = handler.should_capture_content()
             if content and arguments is not None:
-                span.set_attribute("gen_ai.tool.call.arguments", _serialize(arguments))
+                _set_content(span, "gen_ai.tool.call.arguments", _serialize(arguments))
             token = otel_context.attach(trace.set_span_in_context(span))
         except Exception:  # noqa: BLE001 Call the original method directly on SDK failure.
             return await wrapped(*args, **kwargs)
@@ -168,7 +179,7 @@ def _traced_server_handler(handler_fn, tracer, handler: TelemetryHandler):
             content = handler.should_capture_content()
             arguments = getattr(params, "arguments", None)
             if content and arguments is not None:
-                span.set_attribute("gen_ai.tool.call.arguments", _serialize(arguments))
+                _set_content(span, "gen_ai.tool.call.arguments", _serialize(arguments))
             token = otel_context.attach(trace.set_span_in_context(span, parent))
         except Exception:  # noqa: BLE001
             return await handler_fn(req)
