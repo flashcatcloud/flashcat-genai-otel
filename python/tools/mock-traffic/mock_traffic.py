@@ -13,6 +13,15 @@ Environment variables:
     MOCK_INTERVAL     average seconds between runs, default 4
     MOCK_FAULT_RATE   share of runs with injected faults, default 0.03 (plus a few slow requests, +1.5-2.8 s, no timeouts)
     MOCK_ENV          deployment.environment.name, default prod
+    MOCK_APP_SUFFIX   appended to the profile's default application name when --app is not given, default empty
+
+Lab mode (MOCK_LAB=1, off by default; see README.md and mock_lab.py): each profile runs a tool-calling agent loop
+with designed scenarios and writes one ground-truth label per run to a local JSONL file. It refuses to run under the
+three demo application names, so start it with --app or MOCK_APP_SUFFIX (for example -lab). MOCK_FAULT_RATE does
+not apply in lab mode. Lab-only variables start with MOCK_LAB_ and are read only when MOCK_LAB=1.
+
+    MOCK_LAB=1 MOCK_APP_SUFFIX=-lab python mock_traffic.py --profile order --once --lab-force scenario=loop_max_steps
+    MOCK_LAB=1 python mock_traffic.py --profile kefu --app cs-agent-lab --lab-plan 20000
 """
 
 from __future__ import annotations
@@ -413,22 +422,44 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--profile", choices=sorted(PROFILES), required=True)
     ap.add_argument("--app", help="override the default application name (service.name)")
-    ap.add_argument("--once", action="store_true", help="run once and exit (self-check)")
+    ap.add_argument("--once", action="store_true", help="run once and exit (self-check); in lab mode also print a LAB_LABEL line")
+    ap.add_argument("--lab-force", metavar="KEY=VALUE[,...]",
+                    help="lab mode only: pin design dimensions (scenario, intent, tone, paste, gap_topic, answer_kind, polls); such runs are labeled forced")
+    ap.add_argument("--lab-plan", type=int, metavar="N",
+                    help="lab mode only: draw N run designs, print one LAB_PLAN line with the counts and exit without starting the SDK")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-    srv = QuietServer(("127.0.0.1", 0), FakeModels)
+    default_app, build = PROFILES[args.profile]
+    app = args.app or default_app + os.environ.get("MOCK_APP_SUFFIX", "")
+    lab = None
+    if os.environ.get("MOCK_LAB", "0") == "1":
+        # Import the lab only when it is switched on, so the default demo keeps its exact behavior.
+        import sys
+
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import mock_lab
+
+        lab = mock_lab.prepare(args.profile, app, args.lab_force, default_apps=[a for a, _ in PROFILES.values()], script_dir=here)
+        if args.lab_plan is not None:
+            print("LAB_PLAN " + lab.plan(args.lab_plan), flush=True)
+            return
+    elif args.lab_force is not None or args.lab_plan is not None:
+        ap.error("--lab-force and --lab-plan are only available with MOCK_LAB=1")
+
+    srv = QuietServer(("127.0.0.1", 0), lab.handler(FakeModels, tokens_for) if lab else FakeModels)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base_url = f"http://127.0.0.1:{srv.server_address[1]}"
 
-    default_app, build = PROFILES[args.profile]
     os.environ.setdefault("OTEL_RESOURCE_ATTRIBUTES", f"deployment.environment.name={os.environ.get('MOCK_ENV', 'prod')}")
     from flashcat import genai
 
-    diag = genai.init(service_name=args.app or default_app, capture_content="span")
+    diag = genai.init(service_name=app, capture_content="span")
     log.info("flashcat-genai-otel 初始化：%s", json.dumps({k: diag.get(k) for k in ("provider", "instrumentations")}, ensure_ascii=False, default=str))
 
-    run_once = build(genai, base_url)
+    run_once = lab.build(genai, base_url, sessions=Sessions, echo=args.once) if lab else build(genai, base_url)
     interval = float(os.environ.get("MOCK_INTERVAL", "4"))
     fault_rate = float(os.environ.get("MOCK_FAULT_RATE", "0.03"))
 
