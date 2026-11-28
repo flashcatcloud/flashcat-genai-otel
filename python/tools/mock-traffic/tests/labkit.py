@@ -89,6 +89,7 @@ class Receiver:
                             "attrs": {kv.key: _any(kv.value) for kv in sp.attributes},
                             "status": sp.status.code, "status_message": sp.status.message,
                             "start": sp.start_time_unix_nano, "end": sp.end_time_unix_nano,
+                            "events": [{"name": e.name, "attrs": {kv.key: _any(kv.value) for kv in e.attributes}} for e in sp.events],
                         })
         out.sort(key=lambda s: (s["start"], s["end"]))
         return out

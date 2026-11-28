@@ -72,7 +72,7 @@ Scenarios are exclusive within a profile; the rest are `normal`. `kefu` runs als
 | `MOCK_LAB_GATEWAY_RATE` | Share of runs (0 to 1) whose model requests also go through the fake gateway (below). A value outside 0..1 stops the process at startup | `0` |
 | `MOCK_LAB_GATEWAY_APP` | Application name (`service.name`) of the fake gateway's spans | `llm-gateway-lab` |
 
-Lab mode also defaults `FLASHCAT_CODE_LOCATION` to `false` (an explicit value in the environment wins): the lab flows live in `mock_lab.py`, and `code.*` attributes would show the file and function names of the generator.
+Lab mode also defaults `FLASHCAT_CODE_LOCATION` to `false` (an explicit value in the environment wins): the lab flows live in `mock_lab.py`, and `code.*` attributes would show the file and function names of the generator. For the same reason, exception events of lab runs keep `exception.type` and `exception.message` but carry a one-line `exception.stacktrace` (`<type>: <message>`) instead of the stack. The demo profiles keep full stack traces.
 
 ### Fake gateway
 

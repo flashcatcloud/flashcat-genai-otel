@@ -133,3 +133,16 @@ def test_unwritable_label_dir_keeps_running(tmp_path):
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert "lab labels: cannot" in proc.stderr
     assert len(spans) == 4 and "LAB_LABEL" in proc.stdout
+
+
+def test_demo_keeps_full_stacktraces(tmp_path):
+    receiver = Receiver()
+    try:
+        proc = run_mock(["--profile", "kefu", "--once"], receiver=receiver, env={"MOCK_FAULT_RATE": "1", "MOCK_LAB_SEED": "1"})
+        spans = receiver.spans()
+    finally:
+        receiver.close()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    events = [e for s in spans for e in s["events"] if e["name"] == "exception"]
+    assert events, "fault rate 1: the run fails"
+    assert all(e["attrs"]["exception.stacktrace"].startswith("Traceback (most recent call last):") for e in events)

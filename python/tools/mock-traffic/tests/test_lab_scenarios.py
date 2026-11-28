@@ -472,7 +472,7 @@ def test_no_design_leaks(runs):
             if op(span) == "execute_tool":
                 assert set(tool_args(span)) <= TOOL_PARAMS[attrs["gen_ai.tool.name"]], (name, span["name"])
             resource = {k: v for k, v in span["resource"].items() if k != "service.name"}
-            texts = [span["name"], *_strings(attrs), *_strings(resource)]
+            texts = [span["name"], span["status_message"], *_strings(attrs), *_strings(resource), *_strings(span["events"])]
             for text in texts:
                 low = text.lower()
                 for word in LEAK_WORDS:
@@ -481,3 +481,19 @@ def test_no_design_leaks(runs):
         root = root_of(run["spans"])
         msgs = json.loads(root["attrs"]["gen_ai.input.messages"])
         assert len(msgs) == 1 and msgs[0]["role"] == "user" and len(msgs[0]["parts"]) == 1
+
+
+def test_exception_stacktraces_are_masked(runs):
+    """Lab mode keeps exception.type and exception.message; the stack becomes one line without mock_lab.py."""
+    checked = 0
+    for name in ("kefu-retry_error", "kefu-ctl_transient_retry", "order-loop_max_steps"):
+        for span in runs[name]["spans"]:
+            for e in span["events"]:
+                if e["name"] != "exception":
+                    continue
+                a = e["attrs"]
+                assert a["exception.stacktrace"] == f"{a['exception.type']}: {a['exception.message']}", (name, a)
+                assert "\n" not in a["exception.stacktrace"] and "mock" not in a["exception.stacktrace"].lower()
+                assert a["exception.message"] == span["status_message"]
+                checked += 1
+    assert checked == 2 + 1 + 2  # two failed lookups, one timeout, two agent spans at the step limit

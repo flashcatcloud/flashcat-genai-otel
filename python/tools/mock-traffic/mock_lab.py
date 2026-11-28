@@ -1116,6 +1116,32 @@ FLOWS = {"kefu": KefuFlow, "order": OrderFlow, "rag": RagFlow}
 # ---------------------------------------------------------------------------
 
 
+def mask_exception_stacktraces() -> None:
+    """Lab mode only: exception events keep exception.type and exception.message, but exception.stacktrace becomes the
+    single line "<type>: <message>". The full stack would name mock_lab.py and its functions, revealing the generator.
+
+    Wraps the OTel SDK's Span.record_exception once per process; the lab process runs only lab flows.
+    """
+    from opentelemetry.sdk.trace import Span
+
+    original = Span.record_exception
+    if getattr(original, "_lab_masked", False):
+        return
+
+    def record_exception(self, exception, attributes=None, timestamp=None, escaped=False):
+        attrs = dict(attributes or {})
+        try:
+            module, qualname = type(exception).__module__, type(exception).__qualname__
+            etype = f"{module}.{qualname}" if module and module != "builtins" else qualname  # same as the SDK
+            attrs["exception.stacktrace"] = f"{etype}: {exception}"
+        except Exception:  # noqa: BLE001
+            attrs["exception.stacktrace"] = type(exception).__qualname__
+        return original(self, exception, attributes=attrs, timestamp=timestamp, escaped=escaped)
+
+    record_exception._lab_masked = True  # type: ignore[attr-defined]
+    Span.record_exception = record_exception  # type: ignore[method-assign]
+
+
 def quiet_http_logs() -> None:
     """One INFO line per HTTP request adds up to hundreds of MB a month; keep HTTP client logs at WARNING."""
     for name in ("httpx", "httpx2", "httpcore", "httpcore2", "urllib3", "requests", "aiohttp", "openai", "dashscope"):
@@ -1163,6 +1189,7 @@ class Lab:
 
     def build(self, genai, base_url: str, *, sessions: type, echo: bool, clock: Callable[[], dt.datetime] | None = None) -> Callable[[float], None]:
         """Return run_once(fault_rate). MOCK_FAULT_RATE is ignored: lab errors come only from the designed scenarios."""
+        mask_exception_stacktraces()
         flow = FLOWS[self.profile](self, genai, base_url)
         pool = sessions(flow.prefix, flow.pool_size)
         writer = LabelWriter(self.cfg.label_dir, self.app, self.cfg.keep_days, clock)
