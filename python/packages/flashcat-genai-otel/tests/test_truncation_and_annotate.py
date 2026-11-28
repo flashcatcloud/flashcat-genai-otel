@@ -189,3 +189,124 @@ def test_annotate_tools_follow_content_switch_request_does_not(collector, run_sc
     a = [s for s in collector.spans() if s["name"] == "chat qwen-max"][0]["attrs"]
     assert "gen_ai.tool.definitions" not in a
     assert a["gen_ai.request.temperature"] == 0.2 and a["gen_ai.request.reasoning_effort"] == "low"
+
+
+def test_input_truncation_boundaries(collector, run_script):
+    out = run_script(
+        """
+        import json
+        from flashcat import genai
+        genai.init(service_name="svc", metrics=False, capture_content="span")
+
+        @genai.tool("by_annotate")
+        def by_annotate(n, ch):
+            genai.annotate(input=ch * n)
+            return "ok"
+
+        @genai.tool("by_argument")
+        def by_argument(text):
+            return "ok"
+
+        by_annotate(32768, "a")
+        by_annotate(32769, "b")
+        by_annotate(100_000, "汉")
+        # The arguments serialize to {"text": "..."}: 12 characters around the text.
+        by_argument("c" * (32768 - 12))
+        by_argument("d" * (32769 - 12))
+        by_argument("字" * 50_000)
+        genai.flush()
+        print("RESULT:" + json.dumps(len(json.dumps({"text": "字" * 50_000}, ensure_ascii=False))))
+        """,
+        env(collector),
+    )
+    by_first = {}
+    for s in collector.spans():
+        args = s["attrs"]["gen_ai.tool.call.arguments"]
+        by_first[args[0] if s["name"] == "execute_tool by_annotate" else args[10]] = s["attrs"]
+    keys = {"flashcat.content.input_chars", "flashcat.content_truncated"}
+    assert not keys & set(by_first["a"]) and not keys & set(by_first["c"])
+    for ch, n in (("b", 32769), ("汉", 100_000), ("d", 32769), ("字", out)):
+        a = by_first[ch]
+        assert a["flashcat.content.input_chars"] == n and a["flashcat.content_truncated"] is True, ch
+        assert "flashcat.content.output_chars" not in a
+        assert len(a["gen_ai.tool.call.arguments"]) == LIMIT + len(MARK)
+
+
+UNSERIALIZABLE_APP = """
+import datetime, json, pydantic
+from flashcat import genai
+genai.init(service_name="svc", metrics=False, capture_content="span")
+
+class Args(pydantic.BaseModel):
+    city: str
+
+CASES = {
+    "pydantic_class": Args,
+    "set_in_enum": {"type": "string", "enum": {"a", "b"}},
+    "datetime_default": {"type": "string", "default": datetime.datetime(2026, 11, 29)},
+    "valid": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+def make(params):
+    @genai.llm("gpt-4o", provider="openai")
+    def call():
+        genai.annotate(input="where?", output="here", model="gpt-4o-2024-08-06",
+                       usage={"input_tokens": 120, "output_tokens": 12}, finish_reasons=["stop"],
+                       request={"temperature": 0.2, "max_tokens": 256, "reasoning_effort": "low"},
+                       tools=[{"type": "function", "function": {"name": "weather", "parameters": params}}])
+        return "app-result"
+    return call
+
+res = {name: make(p)() for name, p in CASES.items()}
+genai.flush()
+print("RESULT:" + json.dumps({"returns": res, "dropped": genai.diagnostics()["semantics"]["annotate_dropped"]}))
+"""
+
+
+def test_unserializable_tool_definitions_keep_the_rest_of_the_span(collector, run_script):
+    out = run_script(UNSERIALIZABLE_APP, env(collector))
+    assert set(out["returns"].values()) == {"app-result"}
+    assert out["dropped"]["tool_definitions"] == 3
+    spans = collector.spans()
+    assert len(spans) == 4
+    for s in spans:
+        a = s["attrs"]
+        assert a["gen_ai.usage.input_tokens"] == 120 and a["gen_ai.usage.output_tokens"] == 12
+        assert a["gen_ai.response.model"] == "gpt-4o-2024-08-06" and a["gen_ai.response.finish_reasons"] == ["stop"]
+        assert a["gen_ai.request.temperature"] == 0.2 and a["gen_ai.request.max_tokens"] == 256
+        assert a["gen_ai.request.reasoning_effort"] == "low"
+        assert "gen_ai.input.messages" in a and "gen_ai.output.messages" in a
+    with_defs = [s for s in spans if "gen_ai.tool.definitions" in s["attrs"]]
+    assert len(with_defs) == 1
+    assert json.loads(with_defs[0]["attrs"]["gen_ai.tool.definitions"])[0]["parameters"]["properties"] == {"city": {"type": "string"}}
+
+
+def test_request_limits(collector, run_script):
+    out = run_script(
+        """
+        import json
+        from flashcat import genai
+        genai.init(service_name="svc", metrics=False)
+
+        @genai.llm("m")
+        def ask():
+            genai.annotate(request={f"extra_{i:02d}": i for i in range(40)})
+            genai.annotate(request={"extra_00": "replaced", "seed": 2**70, "big": -(2**63) - 1,
+                                    "stop_sequences": ["s"] * 65, "tags": ["t"] * 64})
+            return "ok"
+
+        ask()
+        genai.flush()
+        print("RESULT:" + json.dumps(genai.diagnostics()["semantics"]["annotate_dropped"]))
+        """,
+        env(collector),
+    )
+    (chat,) = collector.spans()
+    a = chat["attrs"]
+    extra = sorted(k for k in a if k.startswith("gen_ai.request.extra_"))
+    assert len(extra) == 32 and a["gen_ai.request.extra_00"] == "replaced"
+    assert a["gen_ai.operation.name"] == "chat" and a["gen_ai.request.model"] == "m"
+    assert "gen_ai.request.seed" not in a and "gen_ai.request.big" not in a and "gen_ai.request.stop_sequences" not in a
+    assert "gen_ai.request.tags" not in a  # the 33rd extra key: over the limit
+    # 8 keys over the limit in the first call; seed, big, stop_sequences, tags in the second.
+    assert out == {"tool_definitions": 0, "request": 12}

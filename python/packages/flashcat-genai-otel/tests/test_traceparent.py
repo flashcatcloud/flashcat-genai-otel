@@ -247,3 +247,107 @@ def test_missing_client_libraries(collector, run_script):
     )
     assert diag == {"enabled": True, "hooks": ["requests.Session.send"], "pending": []}
     assert len(collector.spans()) == 1
+
+
+def test_text_completion_and_generate_content_spans(collector, model_server, run_script):
+    run_script(
+        """
+        import requests, httpx
+        from opentelemetry import trace
+        from flashcat import genai
+        genai.init(service_name="svc", metrics=False)
+        URL = SERVER
+        tracer = trace.get_tracer("custom-instrumentation")
+        for op in ("text_completion", "generate_content"):
+            with tracer.start_as_current_span(f"{op} m", attributes={"gen_ai.operation.name": op}):
+                requests.post(URL + "/" + op + "/requests", json={})
+                httpx.post(URL + "/" + op + "/httpx", json={})
+        genai.flush()
+        """.replace("SERVER", repr(model_server.url)),
+        env(collector),
+    )
+    spans = {s["name"]: s for s in collector.spans()}
+    for op in ("text_completion", "generate_content"):
+        span = spans[f"{op} m"]
+        for client in ("requests", "httpx"):
+            (h,) = model_server.by_path(f"/{op}/{client}")
+            assert parse(h["traceparent"]) == (span["trace_id"], span["span_id"]), (op, client)
+
+
+def test_ended_model_span_still_current_gets_no_traceparent(collector, model_server, run_script):
+    run_script(
+        """
+        import requests, httpx
+        from opentelemetry import trace
+        from flashcat import genai
+        genai.init(service_name="svc", metrics=False)
+        URL = SERVER
+        with trace.get_tracer("x").start_as_current_span("chat m", attributes={"gen_ai.operation.name": "chat"}) as span:
+            requests.post(URL + "/live", json={})
+            span.end()  # ended, but still the current span until the block exits
+            requests.post(URL + "/ended-requests", json={})
+            httpx.post(URL + "/ended-httpx", json={})
+        genai.flush()
+        """.replace("SERVER", repr(model_server.url)),
+        env(collector),
+    )
+    assert "traceparent" in model_server.by_path("/live")[0]
+    for path in ("/ended-requests", "/ended-httpx"):
+        (h,) = model_server.by_path(path)
+        assert "traceparent" not in h, path
+
+
+def test_sdk_export_inside_model_span_carries_no_traceparent(collector, run_script):
+    # BatchSpanProcessor.force_flush exports in the calling thread, so here the SDK's own export request is sent while the
+    # model span is the current span.
+    run_script(
+        """
+        from opentelemetry import trace
+        from flashcat import genai
+        genai.init(service_name="svc", metrics=False)
+
+        @genai.llm("m")
+        def ask():
+            with trace.get_tracer("x").start_as_current_span("work"):
+                pass
+            trace.get_tracer_provider().force_flush()
+
+        ask()
+        genai.flush()
+        """,
+        env(collector),
+    )
+    exports = [r for r in collector.requests if r["path"] == "/v1/traces"]
+    assert len(exports) >= 2  # one from force_flush inside the model span, one for the model span itself
+    assert {s["name"] for s in collector.spans()} == {"work", "chat m"}
+    for r in exports:
+        assert "traceparent" not in {k.lower() for k in r["headers"]}
+
+
+def test_hook_errors_are_counted(collector, model_server, run_script):
+    diag = run_script(
+        """
+        import json, requests
+        from flashcat import genai
+        from flashcat.genai import _propagation
+        genai.init(service_name="svc", metrics=False)
+        URL = SERVER
+
+        def broken(carrier, context=None, setter=None):
+            raise RuntimeError("propagator failed")
+
+        _propagation._PROPAGATOR.inject = broken
+
+        @genai.llm("m")
+        def ask():
+            return requests.post(URL + "/llm", json={}).status_code
+
+        status = ask()
+        genai.flush()
+        print("RESULT:" + json.dumps({"status": status, "diag": genai.diagnostics()["propagate_traceparent"]}))
+        """.replace("SERVER", repr(model_server.url)),
+        env(collector),
+    )
+    assert diag["status"] == 200  # the request is still sent
+    assert "traceparent" not in model_server.by_path("/llm")[0]
+    assert diag["diag"]["errors"] == {"count": 1, "last": "RuntimeError"}

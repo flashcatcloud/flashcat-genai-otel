@@ -439,3 +439,215 @@ def test_diagnostics_report_new_settings(run_script):
     assert diag["code_location"] is False
     assert diag["propagate_traceparent"] == {"enabled": False, "hooks": [], "pending": []}
     assert json.dumps(diag)  # serializable
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 additions
+# ---------------------------------------------------------------------------
+
+NO_INIT_DRIVER = """
+import json, os, sys
+sys.path.insert(0, {pkg!r})
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+mem = InMemorySpanExporter()
+tp = TracerProvider()
+tp.add_span_processor(SimpleSpanProcessor(mem))
+trace.set_tracer_provider(tp)
+os.chdir({cwd!r})
+import agents  # the semantic API without genai.init()
+agents.lookup("A1")
+print("RESULT:" + json.dumps([dict(s.attributes) for s in mem.get_finished_spans()]))
+"""
+
+
+@pytest.mark.parametrize("env_value,expected", [("false", False), ("0", False), (None, True), ("maybe", True)])
+def test_code_location_env_without_init(run_script, code_project, env_value, expected):
+    root, pkg, _ = code_project
+    out = run_script(NO_INIT_DRIVER.format(pkg=str(pkg), cwd=str(root)),
+                     {} if env_value is None else {"FLASHCAT_CODE_LOCATION": env_value})
+    (attrs,) = out
+    assert ("code.function.name" in attrs) is expected
+    if expected:
+        assert attrs["code.file.path"] == os.path.join("app", "agents.py")
+
+
+CWD_GONE = """
+import json, os, sys, tempfile
+sys.path.insert(0, {pkg!r})
+gone = tempfile.mkdtemp()
+os.chdir(gone)
+os.rmdir(gone)  # the working directory no longer exists when init runs
+from flashcat import genai
+d = genai.init(service_name="svc", metrics=False{init_args})
+os.chdir({cwd!r})
+import agents
+agents.lookup("A1")
+genai.flush()
+print("RESULT:" + json.dumps({{"code_location": d["code_location"], "file": os.path.abspath(agents.__file__)}}))
+"""
+
+
+def test_cwd_removed_at_init(collector, run_script, code_project):
+    root, pkg, _ = code_project
+    out = run_script(CWD_GONE.format(pkg=str(pkg), cwd=str(root), init_args=", code_location=False"), env(collector))
+    assert out["code_location"] is False
+    (span,) = collector.spans()
+    assert not any(k.startswith("code.") for k in span["attrs"])
+
+    collector.requests.clear()
+    out = run_script(CWD_GONE.format(pkg=str(pkg), cwd=str(root), init_args=""), env(collector))
+    (span,) = collector.spans()
+    path = span["attrs"]["code.file.path"]  # no init working directory: the absolute path, not a relative one
+    assert os.path.isabs(path) and os.path.samefile(path, out["file"])
+
+
+def test_disabled_sdk_writes_no_code_location(run_script, code_project):
+    root, pkg, _ = code_project
+    out = run_script(
+        """
+        import json, os, sys
+        sys.path.insert(0, PKG)
+        from opentelemetry import trace
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        mem = InMemorySpanExporter()
+        tp = TracerProvider()
+        tp.add_span_processor(SimpleSpanProcessor(mem))
+        trace.set_tracer_provider(tp)
+        os.chdir(ROOT)
+        from flashcat import genai
+        d = genai.init(service_name="svc", metrics=False)
+        import agents
+        agents.lookup("A1")
+        print("RESULT:" + json.dumps({"diag": d["code_location"], "attrs": [dict(s.attributes) for s in mem.get_finished_spans()]}))
+        """.replace("PKG", repr(str(pkg))).replace("ROOT", repr(str(root))),
+        {"FLASHCAT_DISABLED": "true"},
+    )
+    assert out["diag"] is False
+    assert len(out["attrs"]) == 1 and not any(k.startswith("code.") for k in out["attrs"][0])
+
+
+def test_scenario_a_without_versions_has_none_on_resource(collector, run_script):
+    run_script(with_work("""
+        from flashcat import genai
+        d = genai.init(service_name="svc", metrics=False)
+        """, """
+        genai.flush()
+        """), env(collector))
+    spans = collector.spans()
+    assert len(spans) == 2 and spans[0]["resource"]["service.name"] == "svc"
+    for s in spans:
+        assert not {"service.version", "vcs.ref.head.revision"} & (set(s["resource"]) | set(s["attrs"]))
+
+
+def test_nested_llm_records_one_exception_event(collector, run_script):
+    out = run_script(
+        """
+        import json
+        from flashcat import genai
+        genai.init(service_name="svc", metrics=False)
+
+        @genai.llm("inner-model")
+        def inner():
+            raise TimeoutError("gateway timeout")
+
+        @genai.llm("outer-model")
+        def outer():
+            return inner()  # suppressed: shares the outer chat span
+
+        try:
+            outer()
+        except TimeoutError as e:
+            print("RESULT:" + json.dumps(str(e)))
+        genai.flush()
+        """,
+        env(collector),
+    )
+    assert out == "gateway timeout"
+    (chat,) = collector.spans()
+    assert chat["status"] == 2
+    assert [e["name"] for e in chat["events"]] == ["exception"]
+
+
+def test_async_generator_exception_event(collector, run_script):
+    out = run_script(
+        """
+        import asyncio, json
+        from flashcat import genai
+        genai.init(service_name="svc", metrics=False)
+        ERR = ValueError("stream broke")
+
+        @genai.tool("agen")
+        async def agen():
+            yield 1
+            raise ERR
+
+        async def main():
+            got = []
+            try:
+                async for x in agen():
+                    got.append(x)
+            except ValueError as e:
+                return {"got": got, "same": e is ERR}
+        res = asyncio.run(main())
+        genai.flush()
+        print("RESULT:" + json.dumps(res))
+        """,
+        env(collector),
+    )
+    assert out == {"got": [1], "same": True}
+    (span,) = collector.spans()
+    assert span["status"] == 2
+    events = [e for e in span["events"] if e["name"] == "exception"]
+    assert len(events) == 1 and events[0]["attrs"]["exception.type"].endswith("ValueError")
+
+
+def test_original_exception_object_is_reraised(collector, run_script):
+    out = run_script(
+        """
+        import asyncio, json
+        from flashcat import genai
+        genai.init(service_name="svc", metrics=False)
+
+        class OrderError(Exception):
+            pass
+
+        ERR = OrderError("bad order id")
+        ERR.order_id = "A-1"
+
+        @genai.tool("sync")
+        def sync_tool():
+            raise ERR
+
+        @genai.agent("coro")
+        async def coro():
+            raise ERR
+
+        @genai.workflow("gen")
+        def gen():
+            yield 1
+            raise ERR
+
+        res = {}
+        try:
+            sync_tool()
+        except OrderError as e:
+            res["sync"] = e is ERR and e.order_id == "A-1"
+        try:
+            asyncio.run(coro())
+        except OrderError as e:
+            res["coro"] = e is ERR
+        try:
+            list(gen())
+        except OrderError as e:
+            res["gen"] = e is ERR
+        genai.flush()
+        print("RESULT:" + json.dumps(res))
+        """,
+        env(collector),
+    )
+    assert out == {"sync": True, "coro": True, "gen": True}
