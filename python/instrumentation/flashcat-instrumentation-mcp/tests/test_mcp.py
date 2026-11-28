@@ -142,13 +142,15 @@ async def test_truncated_arguments_and_result(exporter):
         """Return a short answer."""
         return "pong"
 
-    from flashcat.instrumentation.mcp import _result_text
-
     result = await _call(app, "fetch", {"text": "x" * 40_000})
     await _call(app, "ping", {"text": "hi"})
     args_len = len(json.dumps({"text": "x" * 40_000}, ensure_ascii=False))
-    result_len = _result_text(result)[1]  # code points of what the instrumentation serializes
-    assert result_len >= 50_000
+    # Computed independently of the instrumentation: the structured result serialized as JSON, else the text blocks.
+    if result.structuredContent is not None:
+        result_len = len(json.dumps(result.structuredContent, ensure_ascii=False))
+    else:
+        result_len = len("\n".join(b.text for b in result.content))
+    assert result_len in (50_000, len(json.dumps({"result": "长" * 50_000}, ensure_ascii=False)))
     fetch_spans = [s for s in exporter.get_finished_spans() if s.name == "tools/call fetch"]
     assert len(fetch_spans) == 2
     for s in fetch_spans:
