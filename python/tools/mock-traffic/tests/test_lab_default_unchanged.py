@@ -146,3 +146,16 @@ def test_demo_keeps_full_stacktraces(tmp_path):
     events = [e for s in spans for e in s["events"] if e["name"] == "exception"]
     assert events, "fault rate 1: the run fails"
     assert all(e["attrs"]["exception.stacktrace"].startswith("Traceback (most recent call last):") for e in events)
+
+
+def test_lab_with_code_location_on_keeps_full_stacktraces(tmp_path):
+    receiver = Receiver()
+    try:
+        proc = run_mock(["--profile", "kefu", "--app", "cs-agent-lab", "--once", "--lab-force", "scenario=retry_error"],
+                        receiver=receiver, env=lab_env(tmp_path / "labels", FLASHCAT_CODE_LOCATION="true"))
+        spans = receiver.spans()
+    finally:
+        receiver.close()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    events = [e for s in spans for e in s["events"] if e["name"] == "exception"]
+    assert len(events) == 2 and all("mock_lab.py" in e["attrs"]["exception.stacktrace"] for e in events)

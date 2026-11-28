@@ -1117,11 +1117,15 @@ FLOWS = {"kefu": KefuFlow, "order": OrderFlow, "rag": RagFlow}
 
 
 def mask_exception_stacktraces() -> None:
-    """Lab mode only: exception events keep exception.type and exception.message, but exception.stacktrace becomes the
-    single line "<type>: <message>". The full stack would name mock_lab.py and its functions, revealing the generator.
+    """Lab mode with code location off: exception events keep exception.type and exception.message, but
+    exception.stacktrace becomes the one line from traceback.format_exception_only ("<type>: <message>"). The full stack
+    would name mock_lab.py and its functions, revealing the generator.
 
-    Wraps the OTel SDK's Span.record_exception once per process; the lab process runs only lab flows.
+    Wraps the OTel SDK's Span.record_exception once per process (the SDK applies the attributes passed in over its
+    defaults); the lab process runs only lab flows.
     """
+    import traceback
+
     from opentelemetry.sdk.trace import Span
 
     original = Span.record_exception
@@ -1131,9 +1135,7 @@ def mask_exception_stacktraces() -> None:
     def record_exception(self, exception, attributes=None, timestamp=None, escaped=False):
         attrs = dict(attributes or {})
         try:
-            module, qualname = type(exception).__module__, type(exception).__qualname__
-            etype = f"{module}.{qualname}" if module and module != "builtins" else qualname  # same as the SDK
-            attrs["exception.stacktrace"] = f"{etype}: {exception}"
+            attrs["exception.stacktrace"] = "".join(traceback.format_exception_only(type(exception), exception)).strip()
         except Exception:  # noqa: BLE001
             attrs["exception.stacktrace"] = type(exception).__qualname__
         return original(self, exception, attributes=attrs, timestamp=timestamp, escaped=escaped)
@@ -1189,7 +1191,8 @@ class Lab:
 
     def build(self, genai, base_url: str, *, sessions: type, echo: bool, clock: Callable[[], dt.datetime] | None = None) -> Callable[[float], None]:
         """Return run_once(fault_rate). MOCK_FAULT_RATE is ignored: lab errors come only from the designed scenarios."""
-        mask_exception_stacktraces()
+        if genai.diagnostics().get("code_location") is False:  # lab defaults FLASHCAT_CODE_LOCATION to false
+            mask_exception_stacktraces()
         flow = FLOWS[self.profile](self, genai, base_url)
         pool = sessions(flow.prefix, flow.pool_size)
         writer = LabelWriter(self.cfg.label_dir, self.app, self.cfg.keep_days, clock)

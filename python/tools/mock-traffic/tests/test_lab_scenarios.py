@@ -493,7 +493,8 @@ def test_exception_stacktraces_are_masked(runs):
                     continue
                 a = e["attrs"]
                 assert a["exception.stacktrace"] == f"{a['exception.type']}: {a['exception.message']}", (name, a)
-                assert "\n" not in a["exception.stacktrace"] and "mock" not in a["exception.stacktrace"].lower()
+                assert "\n" not in a["exception.stacktrace"] and "mock_lab" not in a["exception.stacktrace"]
+                assert ".py" not in a["exception.stacktrace"]
                 assert a["exception.message"] == span["status_message"]
                 checked += 1
     assert checked == 2 + 1 + 2  # two failed lookups, one timeout, two agent spans at the step limit
