@@ -20,7 +20,7 @@ from opentelemetry import metrics as _metrics
 from opentelemetry import trace as _trace
 from opentelemetry.util.genai.handler import TelemetryHandler
 
-from . import _config, _loader, _providers, _semantics
+from . import _config, _loader, _propagation, _providers, _semantics
 from ._config import ConfigError, UPSTREAM_CONTENT_ENUM
 from ._export import ExportStats
 from ._lifecycle import run_bounded
@@ -71,11 +71,19 @@ def init(
     shutdown_timeout_s: float | None = None,
     debug: bool = False,
     prefer: Literal["foreign", "flashcat"] = "foreign",
+    service_version: str | None = None,
+    vcs_revision: str | None = None,
+    code_location: bool | None = None,
+    propagate_traceparent: bool | None = None,
 ) -> dict:
     """Initialize the SDK and return diagnostics (contract §2).
 
     Initialization failures fall back and are recorded in diagnostics. Only invalid argument types raise ValueError.
     Call this before importing model SDKs or frameworks.
+
+    service_version / vcs_revision: written as service.version and vcs.ref.head.revision when set.
+    code_location: write code.function.name, code.file.path and code.line.number on agent, tool and workflow spans (default on).
+    propagate_traceparent: add a W3C traceparent header to HTTP requests sent inside model spans (default on).
     """
     with _lock:
         if _state.get("initialized"):
@@ -85,6 +93,8 @@ def init(
         s = _config.resolve(
             service_name, environment, endpoint, api_key, exporter, capture_content, instrumentations,
             disabled_instrumentations, metrics, resource_attributes, export_timeout_s, shutdown_timeout_s, debug,
+            service_version=service_version, vcs_revision=vcs_revision, code_location=code_location,
+            propagate_traceparent=propagate_traceparent,
         )
         diag: dict = {
             "sdk": {"name": "flashcat-genai-otel", "version": __version__, "language": "python"},
@@ -92,10 +102,18 @@ def init(
             "service_name": s.service_name,
             "environment": s.environment,
             "endpoint": s.endpoint,
+            "service_version": s.service_version,
+            "vcs_revision": s.vcs_revision,
+            "code_location": s.code_location,
+            "propagate_traceparent": {"enabled": False, "hooks": [], "pending": []},
             "problems": list(s.problems),
             "notes": [],
         }
         _state.update(initialized=True, diag=diag, settings=s)
+        try:
+            _semantics.configure_code_location(s.code_location, os.getcwd())
+        except Exception:  # noqa: BLE001
+            pass
 
         if s.disabled:
             diag["notes"].append("FLASHCAT_DISABLED / OTEL_SDK_DISABLED 已开启，未做任何事")
@@ -134,6 +152,11 @@ def init(
                 instrumentation_scope_version=__version__,
             )
         )
+
+        try:
+            diag["propagate_traceparent"] = _propagation.install(s.propagate_traceparent)
+        except Exception as e:  # noqa: BLE001
+            diag["propagate_traceparent"] = {"enabled": False, "hooks": [], "pending": [], "failed": {"install": f"{type(e).__name__}: {e}"}}
 
         try:
             diag["instrumentations"] = _loader.load(
@@ -206,6 +229,8 @@ def _instrumentation_diagnostics(diag: dict) -> None:
 def diagnostics() -> dict:
     """Return the same diagnostics structure as init, with live export counts and stable field names for FlashAI and coding agents."""
     diag = dict(_state.get("diag") or {"enabled": False, "problems": ["init 尚未调用"]})
+    if diag.get("propagate_traceparent", {}).get("enabled"):
+        diag["propagate_traceparent"] = _propagation.snapshot()  # Hooks for client libraries imported after init.
     stats: ExportStats | None = _state.get("stats")
     if stats is not None:
         diag["export"] = stats.snapshot()

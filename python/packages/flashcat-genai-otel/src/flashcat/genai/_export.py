@@ -93,6 +93,9 @@ def _retry_after(response: requests.Response) -> float | None:
 class _RecordingSession(requests.Session):
     """Record each request's HTTP status code and partial_success because OTLPSpanExporter reports only SUCCESS or FAILURE."""
 
+    # Export requests never carry a traceparent, even when a synchronous span processor exports inside a model span.
+    _flashcat_no_traceparent = True
+
     def __init__(self, control: ExportControl, timeout_s: float) -> None:
         super().__init__()
         self._control = control

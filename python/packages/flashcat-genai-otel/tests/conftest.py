@@ -46,7 +46,8 @@ class Collector:
                             "name": sp.name, "scope": ss.scope.name, "resource": res,
                             "span_id": sp.span_id.hex(), "parent": sp.parent_span_id.hex(),
                             "attrs": {kv.key: _any(kv.value) for kv in sp.attributes},
-                            "status": sp.status.code, "kind": sp.kind,
+                            "status": sp.status.code, "kind": sp.kind, "trace_id": sp.trace_id.hex(),
+                            "events": [{"name": e.name, "attrs": {kv.key: _any(kv.value) for kv in e.attributes}} for e in sp.events],
                         })
         return out
 

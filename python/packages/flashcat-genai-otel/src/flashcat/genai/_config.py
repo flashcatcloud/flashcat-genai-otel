@@ -60,6 +60,10 @@ class Settings:
     disabled: bool
     known_hosts: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    service_version: str | None = None
+    vcs_revision: str | None = None
+    code_location: bool = True
+    propagate_traceparent: bool = True
 
 
 def _env(name: str) -> str | None:
@@ -113,6 +117,41 @@ def _truthy(v: str | None) -> bool:
     return (v or "").lower() in ("1", "true", "yes", "on")
 
 
+_BOOL_VALUES = {"1": True, "true": True, "yes": True, "on": True, "0": False, "false": False, "no": False, "off": False}
+
+
+def _switch(explicit: object, env_name: str, arg_name: str, default: bool, problems: list[str]) -> bool:
+    """Resolve an on/off switch: explicit argument > FLASHCAT_* > default.
+
+    Only an explicit argument of the wrong type raises (contract §2). Invalid environment values are reported in problems.
+    """
+    if explicit is not None:
+        if not isinstance(explicit, bool):
+            raise ConfigError(f"{arg_name} 只能是 True / False，收到 {explicit!r}")
+        return explicit
+    raw = _env(env_name)
+    if raw is None:
+        return default
+    value = _BOOL_VALUES.get(raw.lower())
+    if value is None:
+        problems.append(f"{env_name}={raw!r} 不是合法取值（true / false），按默认值 {str(default).lower()} 处理")
+        return default
+    return value
+
+
+def _text_setting(explicit: object, arg_name: str, *fallbacks: str | None) -> str | None:
+    """Resolve a free-form text setting from the explicit argument, then the fallbacks in order. Blank values count as unset."""
+    if explicit is not None:
+        if not isinstance(explicit, str):
+            raise ConfigError(f"{arg_name} 必须是字符串，收到 {explicit!r}")
+        if explicit.strip():
+            return explicit.strip()
+    for v in fallbacks:
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
 def resolve(
     service_name: str | None,
     environment: str | None,
@@ -127,6 +166,10 @@ def resolve(
     export_timeout_s: float,
     shutdown_timeout_s: float | None,
     debug: bool,
+    service_version: str | None = None,
+    vcs_revision: str | None = None,
+    code_location: bool | None = None,
+    propagate_traceparent: bool | None = None,
 ) -> Settings:
     if exporter not in ("auto", "add", "reuse", "none"):
         raise ConfigError(f'exporter 只能是 "auto" / "add" / "reuse" / "none"，收到 {exporter!r}')
@@ -196,6 +239,13 @@ def resolve(
         known.append((urlparse(ep).hostname or "").lower())
 
     attrs = dict(resource_attributes or {})
+    # Service version and VCS revision (step 2 of the AI optimization loop). resource_attributes is an explicit argument too.
+    svc_version = _text_setting(service_version, "service_version", attrs.get("service.version"),
+                                _env("FLASHCAT_SERVICE_VERSION"), res_env.get("service.version"))
+    revision = _text_setting(vcs_revision, "vcs_revision", attrs.get("vcs.ref.head.revision"),
+                             _env("FLASHCAT_VCS_REVISION"), res_env.get("vcs.ref.head.revision"))
+    code_loc = _switch(code_location, "FLASHCAT_CODE_LOCATION", "code_location", True, problems)
+    propagate = _switch(propagate_traceparent, "FLASHCAT_PROPAGATE_TRACEPARENT", "propagate_traceparent", True, problems)
     return Settings(
         service_name=svc,
         environment=env_name,
@@ -215,4 +265,8 @@ def resolve(
         disabled=disabled,
         known_hosts=[h for h in known if h],
         problems=problems,
+        service_version=svc_version,
+        vcs_revision=revision,
+        code_location=code_loc,
+        propagate_traceparent=propagate,
     )

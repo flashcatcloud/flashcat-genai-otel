@@ -56,7 +56,18 @@ def build_resource(s: Settings) -> Resource:
         "telemetry.distro.version": __version__,
     }
     attrs.update(s.resource_attributes)
+    attrs.update(version_attributes(s))
     return Resource.create(attrs)
+
+
+def version_attributes(s: Settings) -> dict[str, str]:
+    """Service version and VCS revision, only when configured (scenario A puts them on the resource)."""
+    out = {}
+    if s.service_version:
+        out["service.version"] = s.service_version
+    if s.vcs_revision:
+        out["vcs.ref.head.revision"] = s.vcs_revision
+    return out
 
 
 def setup_tracing(s: Settings, enricher: ContextEnricher, masking: MaskingConfig, stats: ExportStats) -> ProviderResult:
@@ -95,6 +106,9 @@ def setup_tracing(s: Settings, enricher: ContextEnricher, masking: MaskingConfig
 
     wrapper = None
     if isinstance(provider, TracerProvider):
+        if situation in ("B", "C"):
+            # OTel cannot change an existing provider's resource, so the session processor writes them on every span.
+            enricher.span_attributes = version_attributes(s)
         provider.add_span_processor(enricher)
         if mode == "add":
             if not s.endpoint:

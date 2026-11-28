@@ -21,6 +21,12 @@ Precedence follows this order. **Explicit arguments > `FLASHCAT_*` > standard `O
 | Disable switch | `FLASHCAT_DISABLED` | `OTEL_SDK_DISABLED` | Off | When set, init only returns diagnostics |
 | Flashcat host list | `FLASHCAT_KNOWN_HOSTS` | — | Ingest endpoint host | Determines whether the process is already sending data to Flashcat |
 | Shutdown timeout | `FLASHCAT_SHUTDOWN_TIMEOUT` (seconds, fractional values accepted) | — | `5` | A nonnumeric value or a value ≤ 0 is reported as a problem and falls back to the default. See §9 |
+| Service version | `FLASHCAT_SERVICE_VERSION` | `service.version` in `OTEL_RESOURCE_ATTRIBUTES` | None | Blank means unset. Written only when set (§2) |
+| VCS revision | `FLASHCAT_VCS_REVISION` | `vcs.ref.head.revision` in `OTEL_RESOURCE_ATTRIBUTES` | None | Blank means unset. Written only when set (§2) |
+| Code location | `FLASHCAT_CODE_LOCATION` | — | On | `true / false` (also `1 / 0`, `yes / no`, `on / off`). Other values are reported as a problem and fall back to the default. See §4 |
+| traceparent on model requests | `FLASHCAT_PROPAGATE_TRACEPARENT` | — | On | Same values as the code location switch. See §4.4 |
+
+The last four settings (service version, VCS revision, code location, traceparent on model requests) are implemented in Python first (`init(service_version=, vcs_revision=, code_location=, propagate_traceparent=)`, since 0.3.0). The other languages will follow. In Python, `service.version` / `vcs.ref.head.revision` passed in `resource_attributes` count as explicit arguments.
 
 ## 2. Initialization
 
@@ -35,7 +41,7 @@ Precedence follows this order. **Explicit arguments > `FLASHCAT_*` > standard `O
 | B. A provider exists and sends no data to Flashcat | Append the processor in languages that support it (Python and Go). In TypeScript and Java, fall back to `none` and include instructions in `problems` for adding the Flashcat processor to your SDK configuration |
 | C. A provider exists and already sends data to Flashcat | `reuse` installs only instrumentation and session processing, with no additional exporter |
 
-5. **Resource attributes** for scenario A are `service.name`, `deployment.environment.name`, `telemetry.distro.name=flashcat-genai-otel`, and `telemetry.distro.version=<SDK version>`. The OTel SDK's own `telemetry.sdk.language` identifies the language.
+5. **Resource attributes** for scenario A are `service.name`, `deployment.environment.name`, `telemetry.distro.name=flashcat-genai-otel`, and `telemetry.distro.version=<SDK version>`. The OTel SDK's own `telemetry.sdk.language` identifies the language. When configured, scenario A also writes `service.version` and `vcs.ref.head.revision` (§1). Scenarios B and C cannot change the existing provider's resource, so the session processor writes these two keys as span attributes on every span at start instead (unless the span already has them). Python first, other languages follow.
 
 ## 3. Export
 
@@ -57,7 +63,9 @@ Spans created by the SDK use the scope name `flashcat.genai` and the SDK version
 
 - These attributes are set **when the span starts**. The initial backend tail-sampling filter and session processing both rely on this.
 - **Content is written only when capture is enabled.** Tool writes `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result`. Agent, workflow, and llm write `gen_ai.input.messages` / `gen_ai.output.messages` in the format `[{"role":"user","parts":[{"type":"text","content":"…"}]}]` (the output role is `assistant`). Retrieval writes `gen_ai.retrieval.query.text` / `gen_ai.retrieval.documents` (a JSON array). Embedding omits content, in line with upstream instrumentation, because the GenAI conventions define no embedding input content attribute. Where annotate has supplied no value, the SDK serializes the arguments together as input and uses the return value as output (a list returned by retrieval becomes the documents array). Serialization is limited to 32 KiB. Longer values are truncated and suffixed with `…[truncated]`. The SDK skips traversing object internals and falls back to the language's built-in string representation when serialization fails.
-- **On error,** set the span status to ERROR, write `error.type` (the exception class name), record an exception event, and **rethrow the original exception unchanged**.
+- **On error,** set the span status to ERROR, write `error.type` (the exception class name), record an exception event, and **rethrow the original exception unchanged**. Python records the event with `span.record_exception` as of 0.3.0 (earlier versions only set the status and `error.type`).
+- **Code location.** When the code location switch is on (the default, §1), agent, tool, and workflow spans carry `code.function.name` (`<module>.<qualified name>`), `code.file.path`, and `code.line.number` (the first line of the function's code object, which is its first decorator line when it has decorators). They are computed once when the function is decorated and written when the span starts. The path is relative to the working directory recorded at init when the file is under it, and absolute otherwise. A field that cannot be determined (for example, no source file for code run with `python -c`) is omitted without an error. llm, embedding, retrieval, and trace spans carry no code location. Python first, other languages follow.
+- **Length before truncation.** When the 32 KiB serialization limit truncates an input or output, the span also gets `flashcat.content.input_chars` or `flashcat.content.output_chars` (the length before truncation, in Unicode code points, the same unit as the limit) and `flashcat.content_truncated=true`. Nothing is added when nothing is truncated, and the limit and the `…[truncated]` marker are unchanged. These attributes follow the content written last: when annotate replaces a truncated value with a shorter one, they are removed. For a structured `[{role, content}]` list, the length is the sum over all messages. The retrieval documents array is truncated by dropping documents, not by this rule, and gets no length attribute. The attributes do not depend on the Flashcat export pipeline (they are present in scenario C too). The MCP instrumentation (§4.3) applies the same rule to tool arguments and results. Python first, other languages follow.
 - **`error.type` for model calls.** Flashcat's own model instrumentation (such as the Go middleware and Java Responses instrumentation) writes the HTTP status code as a string (such as `429`) if the error carries one. Otherwise, it writes the exception class name. The SDK leaves values from upstream instrumentation intact. The backend exporter normalizes errors across languages (HTTP status errors normalize to the status code, see the exporter's `genai` mapping).
 - **SDK failures leave application code unaffected.** If creating or ending the span fails, run the original function directly.
 - **Support synchronous, asynchronous, and streaming calls (generators / iterators).** Streaming spans must end on exhaustion, early close, or an exception.
@@ -72,7 +80,7 @@ Use llm / embedding for **uninstrumented** model clients (custom gateways, priva
 
 ### 4.2 annotate
 
-`annotate(input, output, model, usage, finish_reasons, tags)` adds data to the **innermost semantic API span** in the current context (agent / tool / workflow / llm / embedding / retrieval, excluding trace). With no semantic API span in the context, the call is a no-op and reports no error. It leaves spans from upstream instrumentation alone.
+`annotate(input, output, model, usage, finish_reasons, tags, tools, request)` adds data to the **innermost semantic API span** in the current context (agent / tool / workflow / llm / embedding / retrieval, excluding trace). With no semantic API span in the context, the call is a no-op and reports no error. It leaves spans from upstream instrumentation alone.
 
 | Field | agent / workflow | tool | llm | embedding | retrieval |
 |---|---|---|---|---|---|
@@ -82,10 +90,14 @@ Use llm / embedding for **uninstrumented** model clients (custom gateways, priva
 | usage | Ignored | Ignored | `gen_ai.usage.input_tokens`, `output_tokens`, `cache_read.input_tokens`, `cache_write.input_tokens` | `gen_ai.usage.input_tokens` | Ignored |
 | finish_reasons | Ignored | Ignored | `gen_ai.response.finish_reasons` (array of strings) | Ignored | Ignored |
 | tags | `flashcat.tag.<k>` (all types) | Same | Same | Same | Same |
+| tools | Ignored | Ignored | `gen_ai.tool.definitions` | Ignored | Ignored |
+| request | Ignored | Ignored | `gen_ai.request.<name>` | Ignored | Ignored |
 
 - Input and output follow the content capture switch. When the span ends, arguments and return values never overwrite input or output written by annotate.
 - A string produces one text message (the input role is `user` and the output role is `assistant`). A `[{role, content}]` list produces one message per item, serializing any non-string `content`. Other values are serialized and treated as strings. Tool input and output and retrieval input are serialized before being written. Retrieval output follows the documents array rules above.
 - Usage accepts only non-negative integers. Other values are ignored. `cache_write` corresponds to Anthropic cache creation.
+- `tools` are the tool definitions sent to the model and follow the content capture switch. They are written in the same structure as the upstream OpenAI instrumentation (`[{"name", "description", "parameters", "type": "function"}]`). Accepted inputs: the OpenAI style `{"type": "function", "function": {name, description, parameters}}`, a flat `{name, description, parameters}` (or `input_schema` instead of `parameters`), `{name, type}` for non-function tools, and the language's util-genai tool definition objects. Other items are skipped. Python first, other languages follow.
+- `request` holds request parameters and is written regardless of the content capture switch. `temperature`, `top_p`, `top_k`, `max_tokens`, `stop_sequences` (a string or a list of strings), `seed`, `frequency_penalty`, and `presence_penalty` go into the corresponding `gen_ai.request.*` attributes. Any other name is written as `gen_ai.request.<name>`, except `model`, which comes from the llm call itself. Values must be numbers, strings, booleans, or lists of strings; anything else, non-finite numbers, and non-numeric values for the numeric fields above are ignored. Python first, other languages follow.
 - Repeated calls overwrite only the supplied fields.
 
 ### 4.3 MCP tool calls
@@ -103,6 +115,17 @@ The SDK's MCP instrumentation covers only tool calls (`tools/call`) and follows 
 - For MCP SDK versions with built-in instrumentation, skip installing instrumentation and report `source=native` in diagnostics. When a built-in client span sets only `mcp.method.name`, the session processor adds `gen_ai.operation.name=execute_tool` and extracts `gen_ai.tool.name` from the span name so the call appears in AI observability.
 
 Coverage is Python client and server (Flashcat instrumentation for mcp 1.x, built-in instrumentation in 2.x), TypeScript client (`Client.callTool` from `@modelcontextprotocol/sdk`), and Go server (middleware for `github.com/modelcontextprotocol/go-sdk`).
+
+### 4.4 traceparent on model requests
+
+When the switch is on (the default, §1), HTTP requests sent while an instrumented model span is active carry that span's W3C `traceparent`, so an LLM gateway that reports its own spans can join the caller's trace. Python first (since 0.3.0), other languages follow.
+
+- "An instrumented model span is active" means the current span is recording and its `gen_ai.operation.name` is `chat`, `text_completion`, `generate_content`, or `embeddings`. Requests made anywhere else, such as inside a tool span, are left unchanged.
+- Only the Trace Context propagator is used (`traceparent`, plus `tracestate` when the span has one). Baggage is never added, so session data in baggage does not travel to model providers.
+- A request that already has a `traceparent` header is left unchanged.
+- Python patches `httpx.Client.send`, `httpx.AsyncClient.send`, `httpx2.Client.send`, `httpx2.AsyncClient.send` (the OpenAI Python SDK 3.x sends its requests with httpx2), `requests.Session.send`, and `aiohttp.ClientSession._request`. The patches are registered as post-import hooks: a client library that is not installed is never imported, and one imported after init is still patched. The SDK's own export requests never carry the header.
+- A hook that fails to install is recorded in diagnostics (§8) and does not affect the application.
+- Inbound requests are out of scope: the SDK does not extract `traceparent` or baggage from incoming requests.
 
 ## 5. Sessions
 
@@ -160,6 +183,10 @@ The return value of `init()` has the same structure as `diagnostics()`, with the
   "service_name": "kefu-agent",
   "environment": "prod",
   "endpoint": "https://ingest.example.com/v1/traces",
+  "service_version": "1.4.2",
+  "vcs_revision": "9f1c2ab",
+  "code_location": true,
+  "propagate_traceparent": {"enabled": true, "hooks": ["httpx.Client.send", "requests.Session.send"], "pending": ["aiohttp"]},
   "problems": [],
   "notes": [],
   "provider": {"situation": "A", "exporter_mode": "add", "metrics": "add"},
@@ -174,6 +201,7 @@ The return value of `init()` has the same structure as `diagnostics()`, with the
 ```
 
 - `sdk.language` is one of `python / nodejs / go / java`.
+- `service_version`, `vcs_revision`, `code_location`, and `propagate_traceparent` report the effective values of the §1 settings (Python first, other languages follow). `propagate_traceparent.hooks` lists the patched client methods, `pending` lists installed client libraries that have not been imported yet (they are patched on import), and an optional `failed` maps a hook to its error.
 - `instrumentations[].source` is one of `upstream / native / openinference / flashcat`. When different sources instrument different APIs in the same library, report separate entries and distinguish them with the optional `api` field (in Java, the Java Agent instruments openai-java's `chat_completions` and `embeddings`, while the Flashcat extension instruments `responses`). The `status` values are `installed / not_present / disabled / skipped_conflict / skipped_version / instrumentation_not_installed / already_instrumented / failed`, plus `loaded_before_init` (the target library in Node.js loaded before initialization, so it could not be patched) and `not_patched` (runtime confirms the library is in use but the patch did not take effect, for example when Next.js, webpack, or esbuild bundled it in Node.js. The status changes from `installed` to `not_patched` at runtime).
 - In the following cases, the application can run normally and diagnostics can look normal while model data is missing. Add a `problems` entry and log one WARN line per cause.
   - The target library is installed but its instrumentation package is missing (`instrumentation_not_installed`), such as a Node.js project using openai 7.x without the OpenInference package.

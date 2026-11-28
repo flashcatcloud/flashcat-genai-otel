@@ -127,6 +127,7 @@ class ContextEnricher(SpanProcessor):
     Count orphan inference spans (orphan_inference_spans) to flag where decorators may be needed.
     Count inference spans under semantic API llm or embedding spans (nested_inference_spans, contract §4.1).
     Set the AI root marker for spans that qualify as GenAI at start (contract §5.1).
+    In scenarios B and C, write the configured service version and VCS revision on every span (contract §2).
     MaskingWrapper adds the marker at export time for spans that qualify based on their final attributes.
     Use constant-time reads and writes without serialization.
     """
@@ -136,10 +137,15 @@ class ContextEnricher(SpanProcessor):
         self.nested = Counter()
         self._nested_warned = False
         self.ancestry = GenAIAncestry()
+        # Attributes written on every span at start: service.version and vcs.ref.head.revision in scenarios B and C.
+        self.span_attributes: dict[str, str] = {}
 
     def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:
         try:
             attrs = span.attributes or {}
+            for k, v in self.span_attributes.items():
+                if k not in attrs:
+                    span.set_attribute(k, v)
             ctx = parent_context if parent_context is not None else otel_context.get_current()
             conv = otel_context.get_value(CONV_KEY, ctx)
             user = otel_context.get_value(USER_KEY, ctx)
