@@ -124,6 +124,22 @@ Known request fields (`temperature`, `top_p`, `top_k`, `max_tokens`, `stop_seque
 numbers, strings, booleans or lists of strings. The DashScope instrumentation records the `tools` passed to `Generation.call`
 the same way.
 
+### What upstream instrumentation records (checked 2026-11-29)
+
+One call per library with a system prompt, one function tool and request parameters, sent to a local fake model service
+through `genai.init(capture_content="span")`. "Request parameters" are the `gen_ai.request.*` attributes besides the model.
+Setting `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental` changed nothing in these checks.
+
+| Library (versions checked) | Model span from | Request parameters | Tool definitions | System prompt | `traceparent` | Notes |
+|---|---|---|---|---|---|---|
+| Anthropic (anthropic 1.17.0, `opentelemetry-instrumentation-genai-anthropic` 1.3b0) | upstream, `chat {model}` | `max_tokens`, `temperature`, `top_p`, `top_k`, `stop_sequences` | yes | `gen_ai.system_instructions` | yes | anthropic 1.17 also emits its own span (`anthropic.messages.create`, scope `com.anthropic.sdk.python`) as a child of the upstream span, with the same response ID and usage but no tool definitions or content: the call appears twice at span level. anthropic 1.17 no longer takes `temperature` / `top_p` / `top_k` as arguments (sent through `extra_body` here) |
+| LangChain (langchain 1.5.2, langchain-core / langchain-openai 1.8.5, `opentelemetry-instrumentation-genai-langchain` 1.3b0) | LangChain instrumentation, one `chat {model}` span (the inner OpenAI call adds no second span) | `temperature`, `top_p`, `max_tokens` | yes | `role=system` message in `gen_ai.input.messages` | yes | The instrumentation needs the `langchain` package (>= 0.3.22, < 2); with only langchain-core installed it is skipped (`skipped_version`) |
+| OpenAI Agents (openai-agents 0.26.0, `opentelemetry-instrumentation-genai-openai-agents` 1.3b0) | OpenAI instrumentation | `temperature`, `top_p`, `max_tokens` | yes | Responses API (default): `gen_ai.system_instructions`; Chat Completions API: `role=system` message | yes | The agents instrumentation's own `invoke_workflow` / `invoke_agent` spans carry no request parameters or tool definitions |
+| LlamaIndex (llama-index-core 0.14.26, llama-index-llms-openai 0.9.0, `opentelemetry-instrumentation-genai-llama-index` 1.3b0) | OpenAI instrumentation (`OpenAI.chat_with_tools`; the LlamaIndex instrumentation added no span for this direct call) | `temperature`, `max_tokens` | yes (LlamaIndex puts the function signature in the description) | `role=system` message | yes | |
+| Google GenAI (google-genai 2.34.0, `opentelemetry-instrumentation-google-genai` 1.3b0) | upstream, `generate_content {model}` | `temperature`, `top_p`, `top_k` (as a float), `max_tokens`, `stop_sequences` | yes | `gen_ai.system_instructions` | yes | google-genai 3.x is outside the instrumentation's range (< 3): `skipped_version`, no spans |
+| Bedrock (boto3 1.44.13, `opentelemetry-instrumentation-genai-bedrock` 1.3b0, Converse API) | upstream, `chat {model}` | `temperature`, `top_p`, `max_tokens`, `stop_sequences` | yes | `gen_ai.system_instructions` | **no** | botocore sends requests with urllib3, which the `traceparent` hooks do not cover |
+| CrewAI (crewai 1.15.45, `openinference-instrumentation-crewai` 1.1.27) | OpenAI instrumentation (crewai calls the OpenAI SDK) | `temperature`, `max_tokens` | yes, on the OpenAI span | `role=system` message | yes | The OpenInference spans (`Crew_<id>.kickoff`, `<role>._execute_core`) carry neither `llm.invocation_parameters` nor `llm.tools` |
+
 Zero-code mode (`OTEL_PYTHON_DISTRO=flashcat opentelemetry-instrument ...`) also records instrumentation load results.
 If the target library is detected without its instrumentation package, the SDK adds a `problems` entry and logs a WARN line once with the install command.
 `OPENAI_AGENTS_DISABLE_TRACING=1/true/yes` suppresses openai-agents framework spans while model spans continue to appear.
