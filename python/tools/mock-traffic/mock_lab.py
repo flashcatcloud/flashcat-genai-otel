@@ -9,12 +9,17 @@ reply in an in-process slot, the fake model server returns it, and the tool resu
 call. Nothing about the design (scenario, intent, tone, gap) is passed through function arguments, request bodies,
 session IDs or span attributes; it only goes to the label file.
 
+Optional fake gateway (MOCK_LAB_GATEWAY_RATE, default 0): in a drawn run the fake model server also acts as an LLM
+gateway that reports its own chat span, parented on the traceparent header of each chat or generation request, under
+the application MOCK_LAB_GATEWAY_APP. It uses its own TracerProvider, never the global one.
+
 flashcat, opentelemetry, openai and dashscope are imported inside functions, so drawing plans (--lab-plan) and the
 unit tests work without initializing the SDK.
 """
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import datetime as dt
 import io
@@ -113,6 +118,8 @@ class LabConfig:
     latency_scale: float
     allow_default_app: bool
     env_name: str
+    gateway_rate: float = 0.0
+    gateway_app: str = "llm-gateway-lab"
 
 
 def _parse_rate(name: str, raw: str) -> float:
@@ -172,6 +179,15 @@ def load_config(profile: str, env=None, script_dir: str | os.PathLike | None = N
         raise ConfigError(f"MOCK_LAB_LATENCY_SCALE must be a number, got {scale_raw!r}") from None
     if not scale >= 0:
         raise ConfigError(f"MOCK_LAB_LATENCY_SCALE must not be negative, got {scale_raw!r}")
+    gateway_raw = (env.get("MOCK_LAB_GATEWAY_RATE") or "").strip()
+    gateway_rate = 0.0
+    if gateway_raw:
+        try:
+            gateway_rate = float(gateway_raw)
+        except ValueError:
+            raise ConfigError(f"MOCK_LAB_GATEWAY_RATE must be a number, got {gateway_raw!r}") from None
+        if not 0.0 <= gateway_rate <= 1.0:  # also rejects NaN
+            raise ConfigError(f"MOCK_LAB_GATEWAY_RATE must be between 0 and 1, got {gateway_raw!r}")
     base = Path(script_dir) if script_dir else Path(__file__).resolve().parent
     return LabConfig(
         profile=profile,
@@ -185,6 +201,8 @@ def load_config(profile: str, env=None, script_dir: str | os.PathLike | None = N
         latency_scale=scale,
         allow_default_app=(env.get("MOCK_LAB_ALLOW_DEFAULT_APP") or "0").strip() == "1",
         env_name=env.get("MOCK_ENV", "prod"),
+        gateway_rate=gateway_rate,
+        gateway_app=(env.get("MOCK_LAB_GATEWAY_APP") or "").strip() or "llm-gateway-lab",
     )
 
 
@@ -392,6 +410,7 @@ class Recorder:
         self.root_error: BaseException | None = None
         self.trace_id: str | None = None
         self.root_span_id: str | None = None
+        self.gateway_spans = 0
 
     def call_agent(self, fn: Callable, *args, root: bool = False):
         self.agents += 1
@@ -422,6 +441,7 @@ class Recorder:
             raise
         served = reply.get("served") or {}
         self.llm.append({"usage": served.get("usage"), "finish": served.get("finish_reason"), "error": False})
+        self.gateway_spans += served.get("gateway_spans", 0)
         return out
 
     def embedding(self) -> None:
@@ -455,6 +475,7 @@ class Recorder:
             "max_tool_output_chars": max(chars) if chars else None,
             "usage_missing": any(u is None for u in usages),
             "tool_seq": [t["name"] for t in tools],
+            "gateway_spans": self.gateway_spans,  # spans the fake gateway reported; not part of "spans"
         }
 
 
@@ -499,12 +520,76 @@ def message_text(messages) -> str:
     return "".join(parts)
 
 
+class Gateway:
+    """A fake LLM gateway that reports its own chat span under another application name (MOCK_LAB_GATEWAY_APP).
+
+    The span is a child of the request's traceparent header and carries the same response ID, model and usage that
+    the caller receives. Requests without a traceparent get no span. The TracerProvider is private (never set as the
+    global provider) and exports to the same endpoint with the same key as the SDK (FLASHCAT_ENDPOINT, FLASHCAT_API_KEY).
+    """
+
+    def __init__(self, app: str, env_name: str) -> None:
+        from opentelemetry.exporter.otlp.proto.http import Compression
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+        self.provider = TracerProvider(resource=Resource.create({"service.name": app, "deployment.environment.name": env_name}),
+                                       shutdown_on_exit=False)
+        endpoint, key = os.environ.get("FLASHCAT_ENDPOINT"), os.environ.get("FLASHCAT_API_KEY")
+        if endpoint:
+            headers = {"Authorization": "Basic " + base64.b64encode(key.encode()).decode()} if key else None
+            self.provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint, headers=headers,
+                                                                                 compression=Compression.Gzip)))
+        else:
+            log.warning("lab gateway: FLASHCAT_ENDPOINT is not set, gateway spans are not exported")
+        self.tracer = self.provider.get_tracer("llm-gateway")
+        self.propagator = TraceContextTextMapPropagator()
+
+    def start(self, headers, model: str | None, provider: str):
+        from opentelemetry import trace
+        from opentelemetry.trace import SpanKind
+
+        parent = headers.get("traceparent")
+        if not parent:
+            return None
+        carrier = {"traceparent": parent}
+        if headers.get("tracestate"):
+            carrier["tracestate"] = headers.get("tracestate")
+        ctx = self.propagator.extract(carrier)
+        if not trace.get_current_span(ctx).get_span_context().is_valid:
+            return None
+        attrs = {"gen_ai.operation.name": "chat", "gen_ai.provider.name": provider}
+        if model:
+            attrs["gen_ai.request.model"] = model
+        return self.tracer.start_span(f"chat {model}" if model else "chat", context=ctx, kind=SpanKind.CLIENT, attributes=attrs)
+
+    @staticmethod
+    def finish(span, response_id: str | None, model: str | None, input_tokens, output_tokens, cache_read=None) -> None:
+        if response_id:
+            span.set_attribute("gen_ai.response.id", response_id)
+        if model:
+            span.set_attribute("gen_ai.response.model", model)
+        for key, v in (("gen_ai.usage.input_tokens", input_tokens), ("gen_ai.usage.output_tokens", output_tokens),
+                       ("gen_ai.usage.cache_read.input_tokens", cache_read or None)):
+            if isinstance(v, int) and not isinstance(v, bool):
+                span.set_attribute(key, v)
+        span.end()
+
+    def close(self) -> None:
+        self.provider.shutdown()
+
+
 def make_handler(base_cls: type, slot: ReplySlot, tokens_for: Callable[[str], int], latency: Callable[[float], None],
-                 rng: random.Random) -> type:
+                 rng: random.Random, gateway: Gateway | None = None) -> type:
     """Subclass the demo's fake model handler: answer from the slot when a reply is queued, otherwise defer to it.
 
     Embedding requests never consume a reply. Usage follows the contract: input tokens are tokens_for(all message
     text) + 100 with no random part; output tokens follow the reply text unless the flow sets them.
+    When the queued reply is marked for the gateway, the chat or generation request is also reported as a gateway
+    span (embedding requests never are: the gateway span is a chat span).
     """
 
     class LabModels(base_cls):  # type: ignore[misc, valid-type]
@@ -520,13 +605,29 @@ def make_handler(base_cls: type, slot: ReplySlot, tokens_for: Callable[[str], in
                     self.rfile = original
             body = json.loads(raw or b"{}")
             chat = "/chat/completions" in self.path
+            span = None
+            if gateway is not None and reply.get("gateway"):
+                try:
+                    span = gateway.start(self.headers, body.get("model"), "openai" if chat else "dashscope")
+                except Exception:  # noqa: BLE001
+                    log.exception("lab gateway: cannot start the gateway span")
             latency(0.6 if chat else 0.9)
-            if chat:
-                self._lab_chat(body, reply)
-            else:
-                self._lab_generation(body, reply)
+            payload = self._lab_chat(body, reply) if chat else self._lab_generation(body, reply)
+            if span is not None:
+                try:
+                    if chat:
+                        u = payload.get("usage") or {}
+                        gateway.finish(span, payload["id"], payload.get("model"), u.get("prompt_tokens"), u.get("completion_tokens"),
+                                       (u.get("prompt_tokens_details") or {}).get("cached_tokens"))
+                    else:
+                        u = payload.get("usage") or {}
+                        gateway.finish(span, payload["request_id"], body.get("model"), u.get("input_tokens"), u.get("output_tokens"))
+                    reply["served"]["gateway_spans"] = 1
+                except Exception:  # noqa: BLE001
+                    log.exception("lab gateway: cannot finish the gateway span")
+            self._json(200, payload)
 
-        def _lab_chat(self, body: dict, reply: dict) -> None:
+        def _lab_chat(self, body: dict, reply: dict) -> dict:
             prompt_tokens = tokens_for(message_text(body.get("messages"))) + 100
             content = reply.get("content")
             calls = reply.get("tool_calls") or []
@@ -544,9 +645,9 @@ def make_handler(base_cls: type, slot: ReplySlot, tokens_for: Callable[[str], in
                                     "total_tokens": prompt_tokens + completion, "prompt_tokens_details": {"cached_tokens": cached}}
                 usage = {"input_tokens": prompt_tokens, "output_tokens": completion}
             reply["served"] = {"usage": usage, "finish_reason": finish}
-            self._json(200, payload)
+            return payload
 
-        def _lab_generation(self, body: dict, reply: dict) -> None:
+        def _lab_generation(self, body: dict, reply: dict) -> dict:
             msgs = (body.get("input") or {}).get("messages") or []
             input_tokens = tokens_for(message_text(msgs)) + 100
             content = reply.get("content") or ""
@@ -563,7 +664,7 @@ def make_handler(base_cls: type, slot: ReplySlot, tokens_for: Callable[[str], in
                 out["usage"] = {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens}
                 usage = {"input_tokens": input_tokens, "output_tokens": output_tokens}
             reply["served"] = {"usage": usage, "finish_reason": finish}
-            self._json(200, out)
+            return out
 
     return LabModels
 
@@ -609,6 +710,7 @@ class RunState:
     rec: Recorder
     data: dict = dataclasses.field(default_factory=dict)
     faults: dict = dataclasses.field(default_factory=dict)
+    gateway: bool = False  # this run's model requests also go through the fake gateway
 
     def take_fault(self, tool: str) -> bool:
         if self.faults.get(tool, 0) > 0:
@@ -654,6 +756,8 @@ class _OpenAIFlow(_Flow):
         return {"content": content, "tool_calls": [{"id": f"call_{uuid.uuid4().hex[:24]}", "name": name, "arguments": json.dumps(args, ensure_ascii=False)}]}
 
     def chat(self, messages: list, *, reply: dict, max_tokens: int, temperature: float, tools: list | None = None):
+        if self.run.gateway:
+            reply["gateway"] = True
         self.lab.slot.push(reply)
         kwargs: dict[str, Any] = {"model": self.run.design["model"], "messages": messages, "max_tokens": max_tokens, "temperature": temperature}
         if tools:
@@ -955,6 +1059,8 @@ class RagFlow(_Flow):
         return {"dept": self.run.data["dept"]}
 
     def generate(self, messages: list, *, reply: dict, max_tokens: int, temperature: float) -> str:
+        if self.run.gateway:
+            reply["gateway"] = True
         self.lab.slot.push(reply)
 
         def call():
@@ -1008,6 +1114,9 @@ class Lab:
         self.rng = random.Random(seed)  # design draws and run content, caller thread only
         self.tool_rng = random.Random(None if seed is None else f"{seed}/tools")  # tool latency, caller thread
         self.server_rng = random.Random(None if seed is None else f"{seed}/server")  # model latency and cache hits, server thread
+        # Gateway draws use their own generator, so turning the gateway on or off never shifts the design draws.
+        self.gateway_rng = random.Random(None if seed is None else f"{seed}/gateway")
+        self.gateway: Gateway | None = None
         self.slot = ReplySlot()
 
     def plan(self, n: int) -> str:
@@ -1019,7 +1128,23 @@ class Lab:
             time.sleep(d)
 
     def handler(self, base_cls: type, tokens_for: Callable[[str], int]) -> type:
-        return make_handler(base_cls, self.slot, tokens_for, self._model_latency, self.server_rng)
+        if self.cfg.gateway_rate > 0 and self.gateway is None:
+            self.gateway = Gateway(self.cfg.gateway_app, self.cfg.env_name)
+        return make_handler(base_cls, self.slot, tokens_for, self._model_latency, self.server_rng, self.gateway)
+
+    def _draw_gateway(self) -> bool:
+        rate = self.cfg.gateway_rate
+        if self.gateway is None or rate <= 0:
+            return False
+        return rate >= 1 or self.gateway_rng.random() < rate
+
+    def close(self) -> None:
+        """Flush the gateway's spans before the process exits."""
+        if self.gateway is not None:
+            try:
+                self.gateway.close()
+            except Exception:  # noqa: BLE001
+                log.exception("lab gateway: shutdown failed")
 
     def build(self, genai, base_url: str, *, sessions: type, echo: bool, clock: Callable[[], dt.datetime] | None = None) -> Callable[[float], None]:
         """Return run_once(fault_rate). MOCK_FAULT_RATE is ignored: lab errors come only from the designed scenarios."""
@@ -1036,6 +1161,7 @@ class Lab:
             session = pool.pick()
             rec = Recorder()
             run = flow.prepare(design, session, rec)
+            run.gateway = self._draw_gateway()
             flow.run = run
             try:
                 with genai.session(conversation_id=session["id"], user_id=session["user"], tags=flow.session_tags()):
@@ -1064,6 +1190,7 @@ class Lab:
             "scenario": d["scenario"], "control": d["control"], "intent": d["intent"], "tone": d["tone"], "paste": d["paste"],
             "gap": d["gap"], "gap_topic": d["gap_topic"], "answer_kind": d["answer_kind"], "kb_topic": d["kb_topic"],
             "model": d["model"], "input": run.question, "expect": rec.expect(),
+            "gateway": run.gateway,
         }
 
 

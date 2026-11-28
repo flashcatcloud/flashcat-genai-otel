@@ -22,6 +22,10 @@ not apply in lab mode. Lab-only variables start with MOCK_LAB_ and are read only
 
     MOCK_LAB=1 MOCK_APP_SUFFIX=-lab python mock_traffic.py --profile order --once --lab-force scenario=loop_max_steps
     MOCK_LAB=1 python mock_traffic.py --profile kefu --app cs-agent-lab --lab-plan 20000
+
+In lab mode MOCK_LAB_GATEWAY_RATE (0 to 1, default 0) turns on a fake LLM gateway for that share of runs: it reports a
+chat span per model request under MOCK_LAB_GATEWAY_APP (default llm-gateway-lab), parented on the request's
+traceparent. Lab mode also defaults FLASHCAT_CODE_LOCATION to false.
 """
 
 from __future__ import annotations
@@ -454,6 +458,9 @@ def main() -> None:
     base_url = f"http://127.0.0.1:{srv.server_address[1]}"
 
     os.environ.setdefault("OTEL_RESOURCE_ATTRIBUTES", f"deployment.environment.name={os.environ.get('MOCK_ENV', 'prod')}")
+    if lab:
+        # Lab code lives in mock_lab.py; code.* attributes would reveal the generator, so lab runs default to off.
+        os.environ.setdefault("FLASHCAT_CODE_LOCATION", "false")
     from flashcat import genai
 
     diag = genai.init(service_name=app, capture_content="span")
@@ -484,6 +491,8 @@ def main() -> None:
         stop.wait(random.expovariate(1 / interval))
 
     genai.flush(10)
+    if lab:
+        lab.close()
     log.info("退出：runs=%d errors=%d export=%s", runs, errors, export_summary(genai))
 
 

@@ -48,10 +48,12 @@ TOOL_PARAMS = {
     "vector_search": {"query", "top_k"}, "get_document": {"doc", "mode"},
 }
 LABEL_FIELDS = ["v", "ts", "app", "env", "profile", "trace_id", "root_span_id", "session_id", "user_id", "seq", "forced",
-                "scenario", "control", "intent", "tone", "paste", "gap", "gap_topic", "answer_kind", "kb_topic", "model", "input", "expect"]
+                "scenario", "control", "intent", "tone", "paste", "gap", "gap_topic", "answer_kind", "kb_topic", "model", "input", "expect",
+                "gateway"]
 EXPECT_FIELDS = ["spans", "llm_calls", "tool_calls", "tool_errors", "error_spans", "repeat_tool_calls", "repeat_tool",
                  "retry_after_error", "truncated_calls", "max_steps_exit", "root_status", "root_error_type",
-                 "first_input_tokens", "max_input_tokens", "max_tool_output_chars", "usage_missing", "tool_seq"]
+                 "first_input_tokens", "max_input_tokens", "max_tool_output_chars", "usage_missing", "tool_seq", "gateway_spans"]
+GATEWAY_APP = "llm-gateway-lab"
 LEAK_WORDS = (
     [s for rates in mock_lab.SCENARIOS.values() for s in rates] + ["normal", "mock_topic"]
     + [n for n, _ in mock_lab.TONES] + [n for n, _ in mock_lab.GAP_TOPICS]
@@ -105,7 +107,9 @@ def short_type(span):
 
 
 def recount(spans) -> dict:
-    """Independently recompute contract §6.2 from the received spans."""
+    """Independently recompute contract §6.2 from the received spans. Spans of the fake gateway only count in gateway_spans."""
+    gateway = [s for s in spans if s["resource"].get("service.name") == GATEWAY_APP]
+    spans = [s for s in spans if s["resource"].get("service.name") != GATEWAY_APP]
     chats = by_op(spans, "chat")
     tools = by_op(spans, "execute_tool")
     root = root_of(spans)
@@ -134,6 +138,7 @@ def recount(spans) -> dict:
         "max_tool_output_chars": max(results) if results else None,
         "usage_missing": any(i is None for i in inputs),
         "tool_seq": [t["attrs"]["gen_ai.tool.name"] for t in tools],
+        "gateway_spans": len(gateway),
     }
 
 
@@ -162,6 +167,7 @@ def test_run_reports_and_labels(runs, name):
     label = label_of(run)
     assert list(label) == LABEL_FIELDS and list(label["expect"]) == EXPECT_FIELDS
     assert label["v"] == 1 and label["app"] == APPS[run["profile"]] and label["profile"] == run["profile"] and label["forced"] is True
+    assert label["gateway"] is False and label["expect"]["gateway_spans"] == 0  # MOCK_LAB_GATEWAY_RATE is not set
     assert label["seq"] == 1 and label["env"] == "prod"
     assert label["control"] == label["scenario"].startswith("ctl_")
     spans = run["spans"]
