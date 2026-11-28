@@ -486,13 +486,16 @@ def test_no_design_leaks(runs):
 def test_exception_stacktraces_are_masked(runs):
     """Lab mode keeps exception.type and exception.message; the stack becomes one line without mock_lab.py."""
     checked = 0
-    for name in ("kefu-retry_error", "kefu-ctl_transient_retry", "order-loop_max_steps"):
+    expected_type = {"kefu-retry_error": "orders.errors.InvalidOrderIdError", "kefu-ctl_transient_retry": "TimeoutError",
+                     "order-loop_max_steps": "langgraph.errors.GraphRecursionError"}
+    for name, etype in expected_type.items():
         for span in runs[name]["spans"]:
             for e in span["events"]:
                 if e["name"] != "exception":
                     continue
                 a = e["attrs"]
-                assert a["exception.stacktrace"] == f"{a['exception.type']}: {a['exception.message']}", (name, a)
+                assert a["exception.type"] == etype, (name, a)
+                assert a["exception.stacktrace"] == f"{etype}: {span['status_message']}", (name, a)
                 assert "\n" not in a["exception.stacktrace"] and "mock_lab" not in a["exception.stacktrace"]
                 assert ".py" not in a["exception.stacktrace"]
                 assert a["exception.message"] == span["status_message"]

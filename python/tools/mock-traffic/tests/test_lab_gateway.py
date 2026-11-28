@@ -210,3 +210,29 @@ def test_gateway_exports_with_otel_endpoint_only(tmp_path):
     assert "gateway spans are not exported" not in proc.stderr
     gw = [s for s in spans if s["resource"]["service.name"] == GATEWAY_APP]
     assert len(gw) == 2 and len(spans) == 6
+
+
+
+def test_gateway_uses_otel_exporter_headers(tmp_path):
+    """No FLASHCAT_* at all: the endpoint and the Authorization header come from the OTEL_EXPORTER_OTLP_* variables."""
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    receiver = Receiver()
+    try:
+        proc = run_mock(["--profile", "kefu", "--app", "cs-agent-lab", "--once", "--lab-force", "scenario=normal"],
+                        env=lab_env(tmp_path / "labels", 1, MOCK_LAB_GATEWAY_RATE="1", OTEL_EXPORTER_OTLP_ENDPOINT=receiver.url,
+                                    OTEL_EXPORTER_OTLP_HEADERS="Authorization=Basic%20Z3c6c2VjcmV0"))
+        requests = [r for r in receiver.requests if r["path"] == "/v1/traces"]
+    finally:
+        receiver.close()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    by_service: dict = {}
+    for r in requests:
+        req = ExportTraceServiceRequest()
+        req.ParseFromString(r["body"])
+        for rs in req.resource_spans:
+            name = next(kv.value.string_value for kv in rs.resource.attributes if kv.key == "service.name")
+            by_service.setdefault(name, []).append((r["headers"].get("authorization"), sum(len(ss.spans) for ss in rs.scope_spans)))
+    assert sum(n for _, n in by_service[GATEWAY_APP]) == 2
+    assert {auth for auth, _ in by_service[GATEWAY_APP]} == {"Basic Z3c6c2VjcmV0"}
+    assert {auth for auth, _ in by_service["cs-agent-lab"]} == {"Basic Z3c6c2VjcmV0"}

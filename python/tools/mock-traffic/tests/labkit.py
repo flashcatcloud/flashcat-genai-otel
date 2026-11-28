@@ -55,7 +55,8 @@ class Receiver:
                 if self.headers.get("Content-Encoding") == "gzip":
                     body = gzip.decompress(body)
                 with receiver.lock:
-                    receiver.requests.append({"path": self.path, "body": body})
+                    receiver.requests.append({"path": self.path, "body": body,
+                                              "headers": {k.lower(): v for k, v in self.headers.items()}})
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-protobuf")
                 self.send_header("Content-Length", "0")

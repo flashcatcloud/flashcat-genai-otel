@@ -351,3 +351,38 @@ def test_hook_errors_are_counted(collector, model_server, run_script):
     assert diag["status"] == 200  # the request is still sent
     assert "traceparent" not in model_server.by_path("/llm")[0]
     assert diag["diag"]["errors"] == {"count": 1, "last": "RuntimeError"}
+
+
+@pytest.mark.skipif(importlib.util.find_spec("aiohttp") is None, reason="aiohttp is not installed")
+def test_aiohttp_hook_errors_are_counted(collector, model_server, run_script):
+    out = run_script(
+        """
+        import asyncio, json
+        from flashcat import genai
+        from flashcat.genai import _propagation
+        genai.init(service_name="svc", metrics=False)
+        import aiohttp
+        URL = SERVER
+
+        def broken(carrier, context=None, setter=None):
+            raise RuntimeError("propagator failed")
+
+        _propagation._PROPAGATOR.inject = broken
+
+        @genai.llm("m")
+        async def ask():
+            async with aiohttp.ClientSession() as s:
+                async with s.post(URL + "/aiohttp", json={}) as r:
+                    await r.read()
+                    return r.status
+
+        status = asyncio.run(ask())
+        genai.flush()
+        print("RESULT:" + json.dumps({"status": status, "diag": genai.diagnostics()["propagate_traceparent"]}))
+        """.replace("SERVER", repr(model_server.url)),
+        env(collector),
+    )
+    assert out["status"] == 200
+    assert "aiohttp.ClientSession._request" in out["diag"]["hooks"]
+    assert "traceparent" not in model_server.by_path("/aiohttp")[0]
+    assert out["diag"]["errors"] == {"count": 1, "last": "RuntimeError"}

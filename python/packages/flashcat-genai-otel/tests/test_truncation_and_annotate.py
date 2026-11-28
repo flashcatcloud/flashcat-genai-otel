@@ -310,3 +310,37 @@ def test_request_limits(collector, run_script):
     assert "gen_ai.request.tags" not in a  # the 33rd extra key: over the limit
     # 8 keys over the limit in the first call; seed, big, stop_sequences, tags in the second.
     assert out == {"tool_definitions": 0, "request": 12}
+
+
+def test_request_value_boundaries(collector, run_script):
+    """Range and length limits on their own, well under the 32-key limit."""
+    out = run_script(
+        """
+        import json
+        from flashcat import genai
+        genai.init(service_name="svc", metrics=False)
+
+        @genai.llm("m")
+        def ask():
+            genai.annotate(request={
+                "max_int64": 9223372036854775807, "min_int64": -9223372036854775808, "beyond_int32": 3000000000,
+                "over_int64": 9223372036854775808, "under_int64": -9223372036854775809,
+                "list64": ["s"] * 64, "list65": ["s"] * 65,
+            })
+            return "ok"
+
+        ask()
+        genai.flush()
+        print("RESULT:" + json.dumps(genai.diagnostics()["semantics"]["annotate_dropped"]))
+        """,
+        env(collector),
+    )
+    (chat,) = collector.spans()
+    a = chat["attrs"]
+    assert a["gen_ai.request.max_int64"] == 9223372036854775807
+    assert a["gen_ai.request.min_int64"] == -9223372036854775808
+    assert a["gen_ai.request.beyond_int32"] == 3000000000
+    assert a["gen_ai.request.list64"] == ["s"] * 64
+    for name in ("over_int64", "under_int64", "list65"):
+        assert f"gen_ai.request.{name}" not in a, name
+    assert out == {"tool_definitions": 0, "request": 3}

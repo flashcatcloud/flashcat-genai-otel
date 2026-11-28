@@ -463,11 +463,15 @@ print("RESULT:" + json.dumps([dict(s.attributes) for s in mem.get_finished_spans
 """
 
 
-@pytest.mark.parametrize("env_value,expected", [("false", False), ("0", False), (None, True), ("maybe", True)])
-def test_code_location_env_without_init(run_script, code_project, env_value, expected):
+@pytest.mark.parametrize("extra,expected", [
+    ({"FLASHCAT_CODE_LOCATION": "false"}, False), ({"FLASHCAT_CODE_LOCATION": "0"}, False), ({}, True),
+    ({"FLASHCAT_CODE_LOCATION": "maybe"}, True),
+    # OTEL_SDK_DISABLED is not listed: the OTel SDK itself then records no spans.
+    ({"FLASHCAT_DISABLED": "true"}, False),
+])
+def test_code_location_env_without_init(run_script, code_project, extra, expected):
     root, pkg, _ = code_project
-    out = run_script(NO_INIT_DRIVER.format(pkg=str(pkg), cwd=str(root)),
-                     {} if env_value is None else {"FLASHCAT_CODE_LOCATION": env_value})
+    out = run_script(NO_INIT_DRIVER.format(pkg=str(pkg), cwd=str(root)), extra)
     (attrs,) = out
     assert ("code.function.name" in attrs) is expected
     if expected:

@@ -281,3 +281,6 @@ def test_unserializable_tool_definitions_are_left_out():
                                             "parameters": {"type": "string", "enum": {"a", "b"}}}}
     assert [d.name for d in u.tool_definitions([good])] == ["lookup_order"]
     assert u.tool_definitions([good, bad]) is None
+    # A malformed item is skipped instead of becoming a definition with an empty name.
+    assert [d.name for d in u.tool_definitions([{"type": "function", "function": "notadict"}, good])] == ["lookup_order"]
+    assert u.tool_definitions([{"type": "function", "function": "notadict"}]) is None

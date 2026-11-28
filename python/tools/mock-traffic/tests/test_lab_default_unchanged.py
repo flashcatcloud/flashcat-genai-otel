@@ -135,18 +135,32 @@ def test_unwritable_label_dir_keeps_running(tmp_path):
     assert len(spans) == 4 and "LAB_LABEL" in proc.stdout
 
 
+# The demo draws its faults from the global random module and does not read MOCK_LAB_SEED. This wrapper seeds it, so the
+# run is the same every time: with MOCK_FAULT_RATE=1 and seed 2, kefu draws the 429 fault and the agent raises.
+SEEDED = """import random, runpy, sys
+random.seed(int(sys.argv[1]))
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
 def test_demo_keeps_full_stacktraces(tmp_path):
+    wrapper = tmp_path / "seeded.py"
+    wrapper.write_text(SEEDED)
     receiver = Receiver()
     try:
-        proc = run_mock(["--profile", "kefu", "--once"], receiver=receiver, env={"MOCK_FAULT_RATE": "1", "MOCK_LAB_SEED": "1"})
+        proc = run_mock(["2", str(TOOL_DIR / "mock_traffic.py"), "--profile", "kefu", "--once"], receiver=receiver,
+                        script=wrapper, env={"MOCK_FAULT_RATE": "1"})
         spans = receiver.spans()
     finally:
         receiver.close()
     assert proc.returncode == 0, proc.stderr[-2000:]
-    events = [e for s in spans for e in s["events"] if e["name"] == "exception"]
-    assert events, "fault rate 1: the run fails"
-    assert all(e["attrs"]["exception.stacktrace"].startswith("Traceback (most recent call last):") for e in events)
-
+    events = [(s["name"], e) for s in spans for e in s["events"] if e["name"] == "exception"]
+    assert [name for name, _ in events] == ["invoke_agent kefu"]
+    attrs = events[0][1]["attrs"]
+    assert attrs["exception.type"] == "openai.RateLimitError"
+    assert attrs["exception.stacktrace"].startswith("Traceback (most recent call last):")
+    assert "mock_traffic.py" in attrs["exception.stacktrace"]
 
 def test_lab_with_code_location_on_keeps_full_stacktraces(tmp_path):
     receiver = Receiver()
