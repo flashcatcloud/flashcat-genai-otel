@@ -143,9 +143,12 @@ class ContextEnricher(SpanProcessor):
     def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:
         try:
             attrs = span.attributes or {}
-            for k, v in self.span_attributes.items():
-                if k not in attrs:
-                    span.set_attribute(k, v)
+            try:
+                for k, v in self.span_attributes.items():
+                    if k not in attrs:
+                        span.set_attribute(k, v)
+            except Exception:  # noqa: BLE001  Only the version attributes are lost, not the session attributes.
+                pass
             ctx = parent_context if parent_context is not None else otel_context.get_current()
             conv = otel_context.get_value(CONV_KEY, ctx)
             user = otel_context.get_value(USER_KEY, ctx)

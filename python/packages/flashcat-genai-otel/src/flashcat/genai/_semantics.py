@@ -8,17 +8,20 @@ spans of the same kind, set semantic convention attributes, and propagate sessio
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import inspect
 import json
 import logging
 import math
 import os
+import threading
 from typing import Any, Callable, Iterator, Mapping, TypeVar
 
 from opentelemetry import baggage, trace as trace_api
 from opentelemetry import context as otel_context
 from opentelemetry.util.genai.handler import TelemetryHandler
+from opentelemetry.util.genai.utils import gen_ai_json_dumps
 from opentelemetry.util.genai.types import (
     FunctionToolDefinition,
     GenericToolDefinition,
@@ -40,6 +43,11 @@ INPUT_CHARS_ATTR = "flashcat.content.input_chars"
 OUTPUT_CHARS_ATTR = "flashcat.content.output_chars"
 # Request parameters util-genai has fields for. annotate(request=...) writes any other name as gen_ai.request.<name>.
 _REQUEST_FIELDS = ("temperature", "top_p", "top_k", "max_tokens", "stop_sequences", "seed", "frequency_penalty", "presence_penalty")
+# Limits for annotate(request=...): extra gen_ai.request.* keys per span (the span keeps 128 attributes by default, so
+# unbounded keys would push out gen_ai.operation.name and the like), items per list, and the int64 range of OTLP.
+MAX_REQUEST_KEYS = 32
+_MAX_REQUEST_LIST = 64
+_INT64 = (-(2**63), 2**63 - 1)
 _CODE_KINDS = ("agent", "tool", "workflow")
 
 # Track the innermost span created by the semantic API for annotate. Upstream instrumentation spans are excluded.
@@ -47,9 +55,28 @@ _FRAME_KEY = otel_context.create_key("flashcat-genai-otel-semantic-frame")
 _UNSET: Any = object()
 
 _handler: TelemetryHandler | None = None
-# Code location switch and the working directory recorded at init (paths under it are written relative to it).
-_code_location = True
-_code_root: str | None = None
+# Code location switch: None until init configures it. Without init it is read once from FLASHCAT_CODE_LOCATION, so the
+# environment variable also works when the semantic API is used before init or without it.
+_code_location: bool | None = None
+# Working directory recorded at init (paths under it are written relative to it). Before init the current directory is
+# used; None means init could not read it, and absolute paths are written.
+_ROOT_UNSET: Any = object()
+_code_root: Any = _ROOT_UNSET
+
+# What annotate dropped, for diagnostics: calls whose tool definitions could not be serialized, and request entries
+# ignored for their type, range or the key limit.
+_dropped_lock = threading.Lock()
+_dropped = {"tool_definitions": 0, "request": 0}
+
+
+def _count_dropped(key: str, n: int = 1) -> None:
+    with _dropped_lock:
+        _dropped[key] += n
+
+
+def dropped_snapshot() -> dict:
+    with _dropped_lock:
+        return dict(_dropped)
 
 
 def set_handler(h: TelemetryHandler | None) -> None:
@@ -60,6 +87,18 @@ def set_handler(h: TelemetryHandler | None) -> None:
 def configure_code_location(enabled: bool, root: str | None) -> None:
     global _code_location, _code_root
     _code_location, _code_root = bool(enabled), root
+
+
+def code_location_enabled() -> bool:
+    global _code_location
+    if _code_location is None:
+        try:
+            from ._config import env_switch  # noqa: PLC0415
+
+            _code_location = env_switch("FLASHCAT_CODE_LOCATION", True)
+        except Exception:  # noqa: BLE001
+            _code_location = True
+    return _code_location
 
 
 def handler() -> TelemetryHandler:
@@ -250,14 +289,23 @@ def _display_path(path: str, root: str) -> str:
     return path
 
 
+def _current_root() -> str | None:
+    if _code_root is not _ROOT_UNSET:
+        return _code_root
+    try:
+        return os.getcwd()
+    except OSError:  # The working directory was removed.
+        return None
+
+
 def _code_attributes(loc: dict, cache: dict) -> dict:
-    root = _code_root or os.getcwd()
-    if cache.get("root") != root:
+    root = _current_root()
+    if "attrs" not in cache or cache["root"] != root:
         attrs = {}
         if "function" in loc:
             attrs["code.function.name"] = loc["function"]
         if "file" in loc:
-            attrs["code.file.path"] = _display_path(loc["file"], root)
+            attrs["code.file.path"] = _display_path(loc["file"], root) if root else loc["file"]
         if "line" in loc:
             attrs["code.line.number"] = loc["line"]
         cache["root"], cache["attrs"] = root, attrs
@@ -291,33 +339,57 @@ def _tool_definitions(tools: Any) -> list:
     return out
 
 
+def _serializable_tools(defs: list) -> bool:
+    """Check that util-genai can write the definitions. It serializes them together with usage, messages and request
+    parameters at the end of the span, so one unserializable value (a Pydantic class, a set) would lose all of them."""
+    try:
+        gen_ai_json_dumps([dataclasses.asdict(d) for d in defs])
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _request_value(v: Any) -> Any:
-    """Numbers, strings, booleans and lists of strings are kept. Anything else returns _UNSET."""
-    if isinstance(v, (bool, str, int)):
+    """Numbers (finite, int64), strings, booleans and lists of at most 64 strings are kept. Anything else returns _UNSET."""
+    if isinstance(v, (bool, str)):
         return v
+    if isinstance(v, int):
+        return v if _INT64[0] <= v <= _INT64[1] else _UNSET
     if isinstance(v, float):
         return v if math.isfinite(v) else _UNSET
-    if isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
+    if isinstance(v, (list, tuple)) and len(v) <= _MAX_REQUEST_LIST and all(isinstance(x, str) for x in v):
         return list(v)
     return _UNSET
 
 
 def _apply_request(inv, request: Mapping[str, Any]) -> None:
+    dropped = 0
     for name, raw in request.items():
         if not isinstance(name, str) or not name or name == "model":  # The model comes from @genai.llm(model).
             continue
         v = _request_value(raw)
         if v is _UNSET:
+            dropped += 1
             continue
         if name == "stop_sequences":
             v = [v] if isinstance(v, str) else v
             if isinstance(v, list):
                 inv.stop_sequences = v
+            else:
+                dropped += 1
         elif name in _REQUEST_FIELDS:
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 setattr(inv, name, v)
+            else:
+                dropped += 1
         else:
-            inv.attributes[f"gen_ai.request.{name}"] = v
+            key = f"gen_ai.request.{name}"
+            if key not in inv.attributes and sum(1 for k in inv.attributes if k.startswith("gen_ai.request.")) >= MAX_REQUEST_KEYS:
+                dropped += 1
+                continue
+            inv.attributes[key] = v
+    if dropped:
+        _count_dropped("request", dropped)
 
 
 class _Kind:
@@ -385,7 +457,7 @@ def _decorate(kind: _Kind) -> Callable[[F], F]:
             except Exception:  # noqa: BLE001
                 logger.debug("flashcat-genai-otel: 创建 invocation 失败", exc_info=True)
                 return None
-            if loc is not None and _code_location:
+            if loc is not None and code_location_enabled():
                 try:
                     # Directly on the span: util-genai writes invocation attributes only when the span ends.
                     inv.span.set_attributes(_code_attributes(loc, code_cache))
@@ -566,8 +638,11 @@ def annotate(
                 _write_output(frame, output, structured=True)
         if tools is not None and kind == "llm" and inv.should_capture_content:
             defs = _tool_definitions(tools)
-            if defs:
+            if defs and _serializable_tools(defs):
                 inv.tool_definitions = defs
+            elif defs:
+                _count_dropped("tool_definitions")
+                logger.debug("flashcat-genai-otel: 工具定义无法序列化，已丢弃")
         if request and kind == "llm" and isinstance(request, Mapping):
             _apply_request(inv, request)
         if model is not None and kind in ("llm", "embedding"):

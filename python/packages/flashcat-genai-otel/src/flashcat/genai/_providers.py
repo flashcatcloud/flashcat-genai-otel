@@ -56,7 +56,10 @@ def build_resource(s: Settings) -> Resource:
         "telemetry.distro.version": __version__,
     }
     attrs.update(s.resource_attributes)
-    attrs.update(version_attributes(s))
+    try:
+        attrs.update(version_attributes(s))
+    except Exception:  # noqa: BLE001  Only these two attributes are lost.
+        pass
     return Resource.create(attrs)
 
 
@@ -108,7 +111,10 @@ def setup_tracing(s: Settings, enricher: ContextEnricher, masking: MaskingConfig
     if isinstance(provider, TracerProvider):
         if situation in ("B", "C"):
             # OTel cannot change an existing provider's resource, so the session processor writes them on every span.
-            enricher.span_attributes = version_attributes(s)
+            try:
+                enricher.span_attributes = version_attributes(s)
+            except Exception:  # noqa: BLE001
+                pass
         provider.add_span_processor(enricher)
         if mode == "add":
             if not s.endpoint:

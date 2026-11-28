@@ -104,14 +104,19 @@ def init(
             "endpoint": s.endpoint,
             "service_version": s.service_version,
             "vcs_revision": s.vcs_revision,
-            "code_location": s.code_location,
+            "code_location": s.code_location and not s.disabled,
             "propagate_traceparent": {"enabled": False, "hooks": [], "pending": []},
             "problems": list(s.problems),
             "notes": [],
         }
         _state.update(initialized=True, diag=diag, settings=s)
         try:
-            _semantics.configure_code_location(s.code_location, os.getcwd())
+            root = os.getcwd()
+        except Exception:  # noqa: BLE001  The working directory may have been removed: write absolute paths.
+            root = None
+        try:
+            # FLASHCAT_DISABLED: init does nothing else, so the decorators do not write code location either.
+            _semantics.configure_code_location(s.code_location and not s.disabled, root)
         except Exception:  # noqa: BLE001
             pass
 
@@ -245,6 +250,8 @@ def diagnostics() -> dict:
     if res is not None and res.masking is not None:
         sem["masked_spans"] = res.masking.masked.value
         sem["truncated_spans"] = res.masking.truncated.value
+    if enricher is not None:
+        sem["annotate_dropped"] = _semantics.dropped_snapshot()
     if sem:
         diag["semantics"] = sem
     return diag

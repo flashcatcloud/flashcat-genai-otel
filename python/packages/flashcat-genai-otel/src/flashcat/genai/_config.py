@@ -120,6 +120,19 @@ def _truthy(v: str | None) -> bool:
 _BOOL_VALUES = {"1": True, "true": True, "yes": True, "on": True, "0": False, "false": False, "no": False, "off": False}
 
 
+def env_switch(env_name: str, default: bool, problems: list[str] | None = None) -> bool:
+    """Read an on/off FLASHCAT_* switch from the environment. Invalid values fall back to the default (and go to problems)."""
+    raw = _env(env_name)
+    if raw is None:
+        return default
+    value = _BOOL_VALUES.get(raw.lower())
+    if value is None:
+        if problems is not None:
+            problems.append(f"{env_name}={raw!r} 不是合法取值（true / false），按默认值 {str(default).lower()} 处理")
+        return default
+    return value
+
+
 def _switch(explicit: object, env_name: str, arg_name: str, default: bool, problems: list[str]) -> bool:
     """Resolve an on/off switch: explicit argument > FLASHCAT_* > default.
 
@@ -129,14 +142,7 @@ def _switch(explicit: object, env_name: str, arg_name: str, default: bool, probl
         if not isinstance(explicit, bool):
             raise ConfigError(f"{arg_name} 只能是 True / False，收到 {explicit!r}")
         return explicit
-    raw = _env(env_name)
-    if raw is None:
-        return default
-    value = _BOOL_VALUES.get(raw.lower())
-    if value is None:
-        problems.append(f"{env_name}={raw!r} 不是合法取值（true / false），按默认值 {str(default).lower()} 处理")
-        return default
-    return value
+    return env_switch(env_name, default, problems)
 
 
 def _text_setting(explicit: object, arg_name: str, *fallbacks: str | None) -> str | None:

@@ -32,6 +32,15 @@ _lock = threading.Lock()
 _enabled = False
 _registered: set[str] = set()
 _diag: dict[str, Any] = {"enabled": False, "hooks": [], "pending": [], "failed": {}}
+# Errors raised inside a hook while handling a request (the request is still sent, without the header).
+_errors = {"count": 0, "last": None}
+
+
+def _record_error(e: BaseException) -> None:
+    with _lock:
+        _errors["count"] += 1
+        _errors["last"] = type(e).__name__
+    logger.debug("flashcat-genai-otel: 添加 traceparent 失败", exc_info=True)
 
 
 def _carrier() -> dict[str, str] | None:
@@ -77,8 +86,8 @@ def _send_wrapper(wrapped: Callable, instance: Any, args: tuple, kwargs: dict):
             if not getattr(instance, "_flashcat_no_traceparent", False):
                 request = args[0] if args else kwargs.get("request")
                 _set_on(getattr(request, "headers", None))
-        except Exception:  # noqa: BLE001  SDK failures must leave application code unaffected.
-            logger.debug("flashcat-genai-otel: 添加 traceparent 失败", exc_info=True)
+        except Exception as e:  # noqa: BLE001  SDK failures must leave application code unaffected.
+            _record_error(e)
     return wrapped(*args, **kwargs)
 
 
@@ -98,8 +107,8 @@ def _aiohttp_wrapper(wrapped: Callable, instance: Any, args: tuple, kwargs: dict
                         if k not in merged and not _has(defaults, k):
                             merged[k] = v
                     kwargs["headers"] = merged
-        except Exception:  # noqa: BLE001
-            logger.debug("flashcat-genai-otel: 添加 traceparent 失败", exc_info=True)
+        except Exception as e:  # noqa: BLE001
+            _record_error(e)
     return wrapped(*args, **kwargs)
 
 
@@ -147,7 +156,7 @@ def install(enabled: bool) -> dict:
             _registered.add(module_name)
         try:
             present = importlib.util.find_spec(module_name) is not None
-        except (ImportError, ValueError):
+        except Exception:  # noqa: BLE001  ImportError, ValueError, or a broken import hook: treat as not installed.
             present = False
         if not present:
             continue
@@ -165,9 +174,12 @@ def install(enabled: bool) -> dict:
 
 
 def snapshot() -> dict:
-    """Copy for diagnostics: enabled, installed hooks, client libraries not imported yet, failures (if any)."""
+    """Copy for diagnostics: enabled, installed hooks, client libraries not imported yet, install failures and errors
+    raised while handling requests (if any)."""
     with _lock:
         out = {"enabled": _diag["enabled"], "hooks": list(_diag["hooks"]), "pending": list(_diag["pending"])}
         if _diag["failed"]:
             out["failed"] = dict(_diag["failed"])
+        if _errors["count"]:
+            out["errors"] = {"count": _errors["count"], "last": _errors["last"]}
         return out
