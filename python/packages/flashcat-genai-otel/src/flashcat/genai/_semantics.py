@@ -93,9 +93,11 @@ def code_location_enabled() -> bool:
     global _code_location
     if _code_location is None:
         try:
-            from ._config import env_switch  # noqa: PLC0415
+            from ._config import _env, _truthy, env_switch  # noqa: PLC0415
 
-            _code_location = env_switch("FLASHCAT_CODE_LOCATION", True)
+            # Same rule as init: FLASHCAT_DISABLED / OTEL_SDK_DISABLED turn code location off as well.
+            disabled = _truthy(_env("FLASHCAT_DISABLED")) or _truthy(_env("OTEL_SDK_DISABLED"))
+            _code_location = not disabled and env_switch("FLASHCAT_CODE_LOCATION", True)
         except Exception:  # noqa: BLE001
             _code_location = True
     return _code_location

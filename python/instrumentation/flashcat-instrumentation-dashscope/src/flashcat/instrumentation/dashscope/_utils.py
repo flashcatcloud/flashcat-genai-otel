@@ -164,7 +164,7 @@ def tool_definitions(tools: Any) -> list[FunctionToolDefinition] | None:
         if safe_get(tool, "type") != "function":
             continue
         function = safe_get(tool, "function")
-        if function:
+        if function and not isinstance(function, (str, bytes)):  # skip malformed items such as "function": "name"
             out.append(FunctionToolDefinition(name=safe_get(function, "name") or "", description=safe_get(function, "description"),
                                               parameters=safe_get(function, "parameters")))
     if not out:
