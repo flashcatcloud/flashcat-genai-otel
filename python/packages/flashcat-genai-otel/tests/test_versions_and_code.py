@@ -651,3 +651,11 @@ def test_original_exception_object_is_reraised(collector, run_script):
         env(collector),
     )
     assert out == {"sync": True, "coro": True, "gen": True}
+
+
+def test_code_location_absolute_when_cwd_is_filesystem_root(collector, run_script, code_project):
+    root, pkg, _ = code_project
+    out = run_script(_driver(pkg, "/"), env(collector))
+    a = _by_name(collector.spans())["execute_tool lookup"]
+    path = a["code.file.path"]
+    assert os.path.isabs(path) and os.path.samefile(path, out["file"])

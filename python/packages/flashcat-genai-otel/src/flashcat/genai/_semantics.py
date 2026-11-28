@@ -291,11 +291,17 @@ def _display_path(path: str, root: str) -> str:
 
 def _current_root() -> str | None:
     if _code_root is not _ROOT_UNSET:
-        return _code_root
-    try:
-        return os.getcwd()
-    except OSError:  # The working directory was removed.
+        root = _code_root
+    else:
+        try:
+            root = os.getcwd()
+        except OSError:  # The working directory was removed.
+            return None
+    # A filesystem root as working directory (systemd services, containers without WORKDIR) would make every path
+    # "relative" to it; write absolute paths instead.
+    if root and os.path.dirname(os.path.abspath(root)) == os.path.abspath(root):
         return None
+    return root
 
 
 def _code_attributes(loc: dict, cache: dict) -> dict:

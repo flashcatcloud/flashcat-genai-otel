@@ -91,7 +91,7 @@ The instrumentation catalog (install with `pip install 'flashcat-genai-otel[<nam
   session processor writes them as attributes on every span. Use them to compare behavior across releases.
 - **Code location.** `@genai.agent`, `@genai.tool` and `@genai.workflow` spans carry `code.function.name` (`module.QualifiedName`),
   `code.file.path` and `code.line.number`. They are computed once at decoration time. The path is relative to the working
-  directory at `init` when the file is under it, otherwise absolute. Turn it off with `FLASHCAT_CODE_LOCATION=false` if file
+  directory at `init` when the file is under it, otherwise absolute (also when that directory is `/` or no longer exists). Turn it off with `FLASHCAT_CODE_LOCATION=false` if file
   paths should not leave the process.
 - **Length before truncation.** Arguments and return values are serialized up to 32,768 characters and then end with `…[truncated]`.
   When that happens the span also gets `flashcat.content.input_chars` / `flashcat.content.output_chars` (the length before
