@@ -185,3 +185,28 @@ def test_fractional_rate_draws_from_its_own_generator():
     lab2 = mock_lab.Lab("kefu", "cs-agent-lab", cfg, {})
     lab2.gateway = object()
     assert [lab2._draw_gateway() for _ in range(50)] == [expected.random() < 0.25 for _ in range(50)]
+
+
+def test_gateway_export_settings_follow_the_sdk_order():
+    f = mock_lab.gateway_export_settings
+    assert f({}) == (None, None)
+    assert f({"OTEL_EXPORTER_OTLP_ENDPOINT": "http://h:4318/"}) == ("http://h:4318/v1/traces", None)
+    assert f({"OTEL_EXPORTER_OTLP_ENDPOINT": "http://h:4318", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://t/v1/traces"}) == \
+        ("http://t/v1/traces", None)
+    assert f({"FLASHCAT_ENDPOINT": "http://f/v1/traces", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://t/v1/traces",
+              "FLASHCAT_API_KEY": "k:s"}) == ("http://f/v1/traces", "k:s")
+
+
+def test_gateway_exports_with_otel_endpoint_only(tmp_path):
+    receiver = Receiver()
+    try:
+        proc = run_mock(["--profile", "kefu", "--once", "--lab-force", "scenario=normal"],
+                        env=lab_env(tmp_path / "labels", 1, MOCK_APP_SUFFIX="-lab", MOCK_LAB_GATEWAY_RATE="1",
+                                    OTEL_EXPORTER_OTLP_ENDPOINT=receiver.url, FLASHCAT_API_KEY="test:test"))
+        spans = receiver.spans()
+    finally:
+        receiver.close()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "gateway spans are not exported" not in proc.stderr
+    gw = [s for s in spans if s["resource"]["service.name"] == GATEWAY_APP]
+    assert len(gw) == 2 and len(spans) == 6

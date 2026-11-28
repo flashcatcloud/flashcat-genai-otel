@@ -520,12 +520,26 @@ def message_text(messages) -> str:
     return "".join(parts)
 
 
+def gateway_export_settings(env) -> tuple[str | None, str | None]:
+    """Endpoint and key for the gateway, in the SDK's order: FLASHCAT_ENDPOINT, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+    OTEL_EXPORTER_OTLP_ENDPOINT + /v1/traces; FLASHCAT_API_KEY (otherwise the OTLP headers variables apply)."""
+    def get(name):
+        v = (env.get(name) or "").strip()
+        return v or None
+
+    endpoint = get("FLASHCAT_ENDPOINT") or get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    if endpoint is None and get("OTEL_EXPORTER_OTLP_ENDPOINT"):
+        endpoint = get("OTEL_EXPORTER_OTLP_ENDPOINT").rstrip("/") + "/v1/traces"
+    return endpoint, get("FLASHCAT_API_KEY")
+
+
 class Gateway:
     """A fake LLM gateway that reports its own chat span under another application name (MOCK_LAB_GATEWAY_APP).
 
     The span is a child of the request's traceparent header and carries the same response ID, model and usage that
     the caller receives. Requests without a traceparent get no span. The TracerProvider is private (never set as the
-    global provider) and exports to the same endpoint with the same key as the SDK (FLASHCAT_ENDPOINT, FLASHCAT_API_KEY).
+    global provider) and exports to the same endpoint with the same key as the SDK (see gateway_export_settings). Its
+    spans are flushed by close(), which mock_traffic.py calls when the process exits normally.
     """
 
     def __init__(self, app: str, env_name: str) -> None:
@@ -538,13 +552,14 @@ class Gateway:
 
         self.provider = TracerProvider(resource=Resource.create({"service.name": app, "deployment.environment.name": env_name}),
                                        shutdown_on_exit=False)
-        endpoint, key = os.environ.get("FLASHCAT_ENDPOINT"), os.environ.get("FLASHCAT_API_KEY")
+        endpoint, key = gateway_export_settings(os.environ)
         if endpoint:
+            # Without FLASHCAT_API_KEY the exporter reads OTEL_EXPORTER_OTLP_(TRACES_)HEADERS itself, as the SDK does.
             headers = {"Authorization": "Basic " + base64.b64encode(key.encode()).decode()} if key else None
             self.provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint, headers=headers,
                                                                                  compression=Compression.Gzip)))
         else:
-            log.warning("lab gateway: FLASHCAT_ENDPOINT is not set, gateway spans are not exported")
+            log.warning("lab gateway: no endpoint (FLASHCAT_ENDPOINT or OTEL_EXPORTER_OTLP_*), gateway spans are not exported")
         self.tracer = self.provider.get_tracer("llm-gateway")
         self.propagator = TraceContextTextMapPropagator()
 
