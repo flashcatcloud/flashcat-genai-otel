@@ -712,7 +712,7 @@ wheels = [
 
 [[package]]
 name = "flashcat-genai-otel"
-version = "0.4.0"
+version = "0.5.0"
 source = { editable = "packages/flashcat-genai-otel" }
 dependencies = [
     { name = "opentelemetry-api" },
