@@ -1,0 +1,752 @@
+"""Experiment runner and experiment marks (contract §11): protocol against a fake platform, marks under concurrency,
+task errors, content on the experiment span, datasets, return value mapping and the HTTP retry rules."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import textwrap
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+PREFIX = "/api/n9e-plus/agentobs/"
+TOKEN = "fct_test_token_value"
+KEY = "fck_test:s3cret"
+URL = "https://platform.example/agentobs/experiments/12"
+
+
+class FakePlatform:
+    """Answers the experiment API like the platform does and records every request."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self.lock = threading.Lock()
+        self.items = [{"item_key": f"it_{i:012x}", "input": {"question": f"q{i}"}, "expected_output": f"a{i}",
+                       "expected_from": "", "expected_reviewed": True, "metadata": {"tags": [], "note": ""},
+                       "version_added": 1} for i in range(1, 4)]
+        self.created: dict[str, list] = {}
+        self.page_cap = 1000
+        self.queued: dict[str, list] = {}
+        self.hints: list[str] = []
+
+    def queue(self, path: str, payload=None, status: int = 200, error: dict | None = None, err: str = "") -> None:
+        if error is not None:
+            payload = {"error": error}
+        self.queued.setdefault(path, []).append((status, {"dat": payload, "err": err}))
+
+    def paths(self) -> list[str]:
+        return [r["path"] for r in self.requests]
+
+    def bodies(self, path: str) -> list[dict]:
+        return [r["body"] for r in self.requests if r["path"] == path]
+
+    def handle(self, path: str, body: dict):
+        if self.queued.get(path):
+            return self.queued[path].pop(0)
+        if path == "dataset/pull":
+            items = self.created.get(body["name"], self.items)
+            version = 1 if body["name"] in self.created else 3
+            if body.get("version") not in (0, version):
+                return 200, {"dat": {"error": {"code": "version_not_found", "message": "no such version"}}, "err": ""}
+            limit = min(body["limit"], self.page_cap)
+            start = (body["page"] - 1) * limit
+            return 200, {"dat": {"dataset": {"id": 9 if body["name"] in self.created else 3, "app": body["app"],
+                                             "name": body["name"], "unit": "run", "version": version,
+                                             "items": len(items), "description": "d"},
+                                 "items": items[start:start + limit], "total": len(items),
+                                 "has_more": start + limit < len(items)}, "err": ""}
+        if path == "dataset/create":
+            items = [{"item_key": f"it_{0xa00 + i:012x}", **it} for i, it in enumerate(body["items"])]
+            self.created[body["name"]] = items
+            return 200, {"dat": {"dataset": {"id": 9, "app": body["app"], "name": body["name"], "unit": body["unit"],
+                                             "version": 1, "items": len(items), "description": body["description"]},
+                                 "added": len(items), "skipped_duplicate": 0, "skipped_too_large": 0}, "err": ""}
+        if path == "experiment/create":
+            evs = [{"name": e["name"], "kind": e["kind"], "evaluator_id": 7 if e["kind"] == "platform" else 0,
+                    "version": 3 if e["kind"] == "platform" else 0,
+                    "mode": "sync" if e["kind"] == "platform" else "local", "data_type": ""} for e in body["evaluators"]]
+            return 200, {"dat": {"experiment": {"id": 12, "status": "running", "app": body["app"]}, "url": URL,
+                                 "evaluators": evs, "hints": self.hints}, "err": ""}
+        if path == "experiment/evaluate":
+            return 200, {"dat": {"score": {"name": body["evaluator"], "evaluator_id": 7, "version": 3,
+                                           "data_type": "categorical", "value": None, "label": "relevant",
+                                           "assessment": "pass", "explanation": "on topic", "status": "ok",
+                                           "status_reason": "", "score_id": "s1"}}, "err": ""}
+        if path == "experiment/record/add":
+            return 200, {"dat": {"accepted": len(body["records"]), "duplicates": 0, "rejected": [],
+                                 "scores_accepted": sum(len(r["evaluations"]) for r in body["records"]),
+                                 "scores_rejected": []}, "err": ""}
+        if path == "experiment/finish":
+            return 200, {"dat": {"experiment": {"id": 12, "status": body["status"]},
+                                 "summary": {"computed_at": 1, "final": False, "records": {"total": 6}}}, "err": ""}
+        return 404, {"dat": None, "err": "not found"}
+
+
+@pytest.fixture
+def platform():
+    fp = FakePlatform()
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            path = self.path[len(PREFIX):] if self.path.startswith(PREFIX) else self.path
+            body = json.loads(raw.decode("utf-8"))
+            with fp.lock:
+                fp.requests.append({"path": path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
+                status, reply = fp.handle(path, body)
+            data = json.dumps(reply).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    fp.url = f"http://127.0.0.1:{srv.server_address[1]}"
+    yield fp
+    srv.shutdown()
+
+
+@pytest.fixture
+def no_proxy(monkeypatch):
+    for k in list(os.environ):
+        if "proxy" in k.lower() or k.startswith(("FLASHCAT_", "OTEL_")):
+            monkeypatch.delenv(k, raising=False)
+
+
+def run_py(code: str, env: dict) -> tuple[dict, str]:
+    full_env = {k: v for k, v in os.environ.items() if not k.startswith(("OTEL_", "FLASHCAT_")) and "proxy" not in k.lower()}
+    full_env.update(env)
+    p = subprocess.run([sys.executable, "-c", textwrap.dedent(code)], env=full_env, capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        raise AssertionError(f"script failed:\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}")
+    last = [line for line in p.stdout.splitlines() if line.startswith("RESULT:")]
+    return (json.loads(last[-1][len("RESULT:"):]) if last else {}), p.stderr
+
+
+def env_for(platform, collector=None, **extra) -> dict:
+    env = {"FLASHCAT_PLATFORM_URL": platform.url, "FLASHCAT_USER_TOKEN": TOKEN, "FLASHCAT_ENVIRONMENT": "exp-test"}
+    if collector is not None:
+        env.update(FLASHCAT_ENDPOINT=collector.url + "/v1/traces", FLASHCAT_API_KEY=KEY)
+    env.update(extra)
+    return env
+
+
+HEAD = """
+import json, sys, threading
+from flashcat import genai
+genai.init(service_name="order-ops-agent", metrics=False, instrumentations=[])
+from flashcat.genai import experiments as fx
+from flashcat.genai.experiments import _client, _runner
+_client.BACKOFF_S = (0, 0, 0)
+_runner.REPORT_INTERVAL_S = 1e9
+"""
+
+
+def rows_out() -> str:
+    return """
+def rows(res):
+    return [{"item_key": r.item_key, "run_index": r.run_index, "trace_id": r.trace_id, "span_id": r.span_id,
+             "output": r.output, "error": r.error, "duration_ms": r.duration_ms,
+             "evals": {k: {"assessment": v.assessment, "status": v.status, "status_reason": v.status_reason,
+                           "label": v.label, "value": v.value, "data_type": v.data_type, "error": v.error}
+                       for k, v in r.evaluations.items()}} for r in res.rows]
+"""
+
+
+def experiment_spans(collector) -> list[dict]:
+    return [s for s in collector.spans() if s["attrs"].get("flashcat.span.kind") == "experiment"]
+
+
+# ---------------------------------------------------------------------------
+# Protocol: order of calls and the fields of every request (contract §11, the five steps)
+# ---------------------------------------------------------------------------
+
+
+def test_protocol_order_and_fields(platform, collector):
+    platform.page_cap = 2  # Two pull pages; the second must pin the version the first returned.
+    platform.hints = ["this app also has production traffic under exp-test"]
+    out, err = run_py(HEAD + rows_out() + """
+_runner.RECORD_BATCH = 4
+ds = fx.pull_dataset("order-regression")
+
+def task(input_data, config):
+    q = input_data["question"]
+    return "wrong" if q == "q3" else "a" + q[1:]
+
+def exact_match(input_data, output_data, expected_output):
+    return output_data == expected_output
+
+def overall(inputs, outputs, expected_outputs, evaluations):
+    assert len(inputs) == 6 and len(evaluations["exact_match"]) == 6
+    return 0.5
+
+exp = fx.experiment(name="retry-fix", task=task, dataset=ds,
+                    evaluators=[exact_match, fx.RemoteEvaluator("answer_relevance")],
+                    summary_evaluators=[overall], config={"prompt": "v2"})
+from opentelemetry import trace
+with genai.session(conversation_id="c-outer"), trace.get_tracer("app").start_as_current_span("caller"):
+    res = exp.run(runs=2)  # jobs=1 runs on this thread: the caller's span and session must not leak in.
+genai.flush()
+print("RESULT:" + json.dumps({"rows": rows(res), "url": exp.url, "id": exp.id, "summary": res.summary,
+                              "ds": [ds.id, ds.version, len(ds.records)],
+                              "sum": {k: v.value for k, v in res.summary_evaluations.items()}}))
+""", env_for(platform, collector))
+
+    ev, rec = "experiment/evaluate", "experiment/record/add"
+    assert platform.paths() == ["dataset/pull", "dataset/pull", "experiment/create",
+                                ev, ev, ev, ev, rec, ev, ev, rec, "experiment/finish"]
+    for r in platform.requests:
+        assert r["headers"]["x-user-token"] == TOKEN
+        assert r["headers"]["content-type"] == "application/json"
+        assert r["headers"]["user-agent"].startswith("flashcat-genai-otel-python/")
+
+    pulls = platform.bodies("dataset/pull")
+    assert pulls[0] == {"app": "order-ops-agent", "name": "order-regression", "version": 0, "page": 1, "limit": 500}
+    assert pulls[1] == {"app": "order-ops-agent", "name": "order-regression", "version": 3, "page": 2, "limit": 500}
+    assert out["ds"] == [3, 3, 3]
+
+    create = platform.bodies("experiment/create")[0]
+    code_ref = create.pop("code_ref")
+    assert isinstance(code_ref, str)
+    assert create == {"app": "order-ops-agent", "env": "exp-test", "dataset_id": 3, "dataset_version": 3,
+                      "name": "retry-fix", "description": "", "config": {"prompt": "v2"}, "sdk": "python/0.5.0",
+                      "runs": 2, "items": 3,
+                      "evaluators": [{"name": "exact_match", "kind": "local"}, {"name": "answer_relevance", "kind": "platform"}]}
+
+    # Records run in dataset order, each sample `runs` times, and every record is a new trace rooted at the experiment span.
+    spans = experiment_spans(collector)
+    assert len(spans) == 6 and all(s["parent"] == "" for s in spans)
+    assert len({s["trace_id"] for s in spans}) == 6
+    by_key = {(s["attrs"]["flashcat.dataset.item_id"], s["attrs"]["flashcat.experiment.run_index"]): s for s in spans}
+    keys = [(f"it_{i:012x}", n) for i in range(1, 4) for n in (1, 2)]
+    assert [(r["item_key"], r["run_index"]) for r in out["rows"]] == keys
+    for r in out["rows"]:
+        s = by_key[(r["item_key"], r["run_index"])]
+        assert (r["trace_id"], r["span_id"]) == (s["trace_id"], s["span_id"])
+        a = s["attrs"]
+        assert a["flashcat.experiment.id"] == "12" and a["flashcat.experiment.name"] == "retry-fix"
+        assert a["flashcat.dataset.name"] == "order-regression" and a["flashcat.genai.root"] is True
+        assert "gen_ai.conversation.id" not in a
+        assert json.loads(a["gen_ai.input.messages"])[0]["parts"][0]["content"] == json.dumps({"question": "q" + r["item_key"][-1]})
+        assert json.loads(a["gen_ai.output.messages"])[0]["parts"][0]["content"] == r["output"]
+
+    evals = platform.bodies(ev)
+    assert [(b["item_key"], b["run_index"]) for b in evals] == keys
+    for b, r in zip(evals, out["rows"]):
+        assert b == {"experiment_id": 12, "item_key": r["item_key"], "run_index": r["run_index"], "trace_id": r["trace_id"],
+                     "span_id": r["span_id"], "evaluator": "answer_relevance",
+                     "input": {"question": "q" + r["item_key"][-1]}, "output": r["output"]}
+
+    batches = platform.bodies(rec)
+    assert [len(b["records"]) for b in batches] == [4, 2] and all(b["experiment_id"] == 12 for b in batches)
+    records = [x for b in batches for x in b["records"]]
+    for x, r in zip(records, out["rows"]):
+        assert set(x) == {"item_key", "run_index", "trace_id", "span_id", "status", "error", "duration_ms", "evaluations"}
+        assert (x["item_key"], x["run_index"], x["trace_id"], x["span_id"]) == (r["item_key"], r["run_index"], r["trace_id"], r["span_id"])
+        assert x["status"] == "ok" and x["error"] == "" and isinstance(x["duration_ms"], int) and x["duration_ms"] >= 0
+        passed = r["output"] != "wrong"
+        # Local results only: the platform writes the remote ones itself.
+        assert x["evaluations"] == [{"name": "exact_match", "data_type": "boolean", "value": passed, "label": "",
+                                     "assessment": "pass" if passed else "fail", "explanation": "", "error": ""}]
+        assert r["evals"]["answer_relevance"]["label"] == "relevant" and r["evals"]["answer_relevance"]["status"] == "ok"
+
+    assert platform.bodies("experiment/finish") == [{"experiment_id": 12, "status": "finished", "error": "",
+                                                     "summary_evaluations": [{"name": "overall", "value": 0.5, "label": "",
+                                                                              "assessment": "", "explanation": ""}]}]
+    assert out["url"] == URL and out["id"] == 12 and out["summary"]["records"]["total"] == 6 and out["sum"] == {"overall": 0.5}
+    assert "this app also has production traffic under exp-test" in err
+    assert "content capture is off" in err
+    assert "exact_match (local): pass 4/6 (66.7%), errors 0" in err
+    assert "answer_relevance (platform): pass 6/6 (100.0%)" in err and URL in err
+    assert TOKEN not in err
+
+
+# ---------------------------------------------------------------------------
+# Marks under concurrency (acceptance 6): every span carries only its own record's marks
+# ---------------------------------------------------------------------------
+
+
+def test_marks_stay_with_their_record_with_jobs_4(platform):
+    platform.items.append({"item_key": "it_000000000004", "input": {"question": "q4"}, "expected_output": None})
+    out, _ = run_py("""
+import json, threading
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.resources import Resource
+mem = InMemorySpanExporter()
+tp = TracerProvider(resource=Resource.create({"service.name": "order-ops-agent"}))
+tp.add_span_processor(SimpleSpanProcessor(mem))
+trace.set_tracer_provider(tp)
+from flashcat import genai
+genai.init(service_name="order-ops-agent", metrics=False, instrumentations=[], exporter="none")
+from flashcat.genai import experiments as fx
+from flashcat.genai.experiments import _runner
+_runner.REPORT_INTERVAL_S = 1e9
+tr = trace.get_tracer("app")
+barrier = threading.Barrier(4, timeout=20)
+
+@genai.tool("lookup")
+def lookup(q):
+    with tr.start_as_current_span("db"):
+        barrier.wait()  # All four records have open spans at the same time.
+    return q
+
+@genai.agent("kefu")
+def answer(q):
+    with tr.start_as_current_span("app-step"):
+        barrier.wait()
+        return lookup(q)
+
+ds = fx.pull_dataset("order-regression")
+exp = fx.experiment(name="concurrency", task=lambda inp, cfg: answer(inp["question"]), dataset=ds)
+with genai.session(conversation_id="c-outer"), tr.start_as_current_span("caller"):
+    res = exp.run(jobs=4)
+with tr.start_as_current_span("after"):
+    pass
+spans = [{"name": s.name, "trace": format(s.context.trace_id, "032x"), "span": format(s.context.span_id, "016x"),
+          "parent": format(s.parent.span_id, "016x") if s.parent else "", "attrs": dict(s.attributes)}
+         for s in mem.get_finished_spans()]
+print("RESULT:" + json.dumps({"spans": spans, "errors": [r.error for r in res.rows]}, default=str))
+""", env_for(platform))
+    assert out["errors"] == ["", "", "", ""]
+    spans = out["spans"]
+    traces: dict[str, list] = {}
+    for s in spans:
+        traces.setdefault(s["trace"], []).append(s)
+    exp_traces = {t: ss for t, ss in traces.items() if any(s["attrs"].get("flashcat.span.kind") == "experiment" for s in ss)}
+    assert len(exp_traces) == 4
+    seen = set()
+    for ss in exp_traces.values():
+        root = [s for s in ss if s["attrs"].get("flashcat.span.kind") == "experiment"]
+        assert len(root) == 1 and root[0]["parent"] == ""  # The caller's span is not the parent: empty context.
+        item = root[0]["attrs"]["flashcat.dataset.item_id"]
+        seen.add(item)
+        assert sorted(s["name"] for s in ss) == sorted(["experiment concurrency", "invoke_agent kefu", "app-step",
+                                                        "execute_tool lookup", "db"])
+        for s in ss:
+            assert s["attrs"]["flashcat.experiment.id"] == "12"
+            assert s["attrs"]["flashcat.dataset.item_id"] == item
+            assert "gen_ai.conversation.id" not in s["attrs"]  # session() around run() does not leak in.
+            if s is not root[0]:
+                assert "flashcat.span.kind" not in s["attrs"] or s["attrs"]["flashcat.span.kind"] != "experiment"
+                assert "flashcat.experiment.run_index" not in s["attrs"]
+    assert seen == {f"it_{i:012x}" for i in range(1, 5)}
+    others = [s for s in spans if s["trace"] not in exp_traces]
+    assert sorted(s["name"] for s in others) == ["after", "caller"]
+    for s in others:
+        assert "flashcat.experiment.id" not in s["attrs"] and "flashcat.dataset.item_id" not in s["attrs"]
+
+
+# ---------------------------------------------------------------------------
+# Task errors (acceptance 4) and raise_errors
+# ---------------------------------------------------------------------------
+
+
+def test_task_error_is_recorded_and_the_run_goes_on(platform, collector):
+    out, err = run_py(HEAD + rows_out() + """
+ds = fx.pull_dataset("order-regression")
+
+def task(input_data, config):
+    if input_data["question"] == "q2":
+        raise ValueError("boom")
+    return "a" + input_data["question"][1:]
+
+calls = []
+def exact_match(input_data, output_data, expected_output):
+    calls.append(input_data["question"])
+    return output_data == expected_output
+
+res = fx.experiment(name="errs", task=task, dataset=ds, evaluators=[exact_match, fx.RemoteEvaluator("answer_relevance")]).run(jobs=2)
+genai.flush()
+print("RESULT:" + json.dumps({"rows": rows(res), "calls": sorted(calls)}))
+""", env_for(platform, collector))
+    rows = {r["item_key"]: r for r in out["rows"]}
+    bad = rows["it_000000000002"]
+    assert bad["error"] == "ValueError: boom" and bad["output"] is None
+    assert bad["evals"]["exact_match"]["status"] == "skipped" and bad["evals"]["exact_match"]["status_reason"] == "task_error"
+    assert out["calls"] == ["q1", "q3"]  # Evaluators do not run on a failed record.
+    assert all(b["item_key"] != "it_000000000002" for b in platform.bodies("experiment/evaluate"))
+    records = {x["item_key"]: x for b in platform.bodies("experiment/record/add") for x in b["records"]}
+    assert len(records) == 3
+    assert records["it_000000000002"]["status"] == "error" and records["it_000000000002"]["error"] == "ValueError: boom"
+    assert records["it_000000000002"]["evaluations"] == []
+    assert records["it_000000000001"]["status"] == "ok"
+    assert platform.bodies("experiment/finish")[0]["status"] == "finished"
+
+    span = {s["attrs"]["flashcat.dataset.item_id"]: s for s in experiment_spans(collector)}["it_000000000002"]
+    assert span["status"] == 2  # ERROR
+    assert any(e["name"] == "exception" and e["attrs"]["exception.message"] == "boom" for e in span["events"])
+    assert "gen_ai.output.messages" not in span["attrs"] and "gen_ai.input.messages" in span["attrs"]
+    assert "3 record(s), 1 task error(s)" in err and "exact_match (local): pass 2/2" in err
+
+
+def test_raise_errors_stops_and_finishes_failed(platform, collector):
+    out, _ = run_py(HEAD + """
+ds = fx.pull_dataset("order-regression")
+ran = []
+def task(input_data, config):
+    ran.append(input_data["question"])
+    if input_data["question"] == "q2":
+        raise ValueError("boom")
+    return "ok"
+exp = fx.experiment(name="abort", task=task, dataset=ds)
+try:
+    exp.run(raise_errors=True)
+    raised = None
+except ValueError as e:
+    raised = str(e)
+genai.flush()
+print("RESULT:" + json.dumps({"raised": raised, "ran": ran, "rows": len(exp.results.rows)}))
+""", env_for(platform, collector))
+    assert out == {"raised": "boom", "ran": ["q1", "q2"], "rows": 2}
+    records = [x for b in platform.bodies("experiment/record/add") for x in b["records"]]
+    assert [(x["item_key"], x["status"]) for x in records] == [("it_000000000001", "ok"), ("it_000000000002", "error")]
+    fin = platform.bodies("experiment/finish")
+    assert len(fin) == 1 and fin[0]["status"] == "failed" and "ValueError: boom" in fin[0]["error"]
+    assert len(experiment_spans(collector)) == 2
+
+
+# ---------------------------------------------------------------------------
+# No token, platform refusals (acceptance 5)
+# ---------------------------------------------------------------------------
+
+
+def _local_dataset():
+    from flashcat.genai.experiments import Dataset, Record
+
+    return Dataset(id=3, app="order-ops-agent", name="order-regression", unit="run", version=3,
+                   records=[Record(item_key="it_000000000001", input={"question": "q1"})])
+
+
+@pytest.mark.parametrize("missing", ["FLASHCAT_USER_TOKEN", "FLASHCAT_PLATFORM_URL"])
+def test_missing_env_creates_nothing(platform, no_proxy, monkeypatch, missing):
+    from flashcat.genai import experiments as fx
+
+    monkeypatch.setenv("FLASHCAT_PLATFORM_URL", platform.url)
+    monkeypatch.setenv("FLASHCAT_USER_TOKEN", TOKEN)
+    monkeypatch.delenv(missing)
+    called = []
+    exp = fx.experiment(name="x", task=lambda i, c: called.append(i), dataset=_local_dataset())
+    with pytest.raises(fx.ExperimentError, match=missing):
+        exp.run()
+    with pytest.raises(fx.ExperimentError, match=missing):
+        fx.pull_dataset("order-regression", app="order-ops-agent")
+    assert platform.requests == [] and called == [] and exp.id is None
+
+
+def test_create_refused_before_the_first_record(platform, collector):
+    platform.queue("experiment/create", error={"code": "evaluator_not_supported", "hint": "",
+                                               "message": "evaluator tool_selection looks at the run"})
+    out, _ = run_py(HEAD + """
+ds = fx.pull_dataset("order-regression")
+called = []
+exp = fx.experiment(name="x", task=lambda i, c: called.append(i), dataset=ds, evaluators=[fx.RemoteEvaluator("tool_selection")])
+try:
+    exp.run()
+    got = None
+except fx.ExperimentError as e:
+    got = {"code": e.code, "message": e.message, "text": str(e)}
+genai.flush()
+print("RESULT:" + json.dumps({"got": got, "called": called}))
+""", env_for(platform, collector))
+    assert out["got"]["code"] == "evaluator_not_supported"
+    assert out["got"]["message"] == "evaluator tool_selection looks at the run"
+    assert "evaluator_not_supported" in out["got"]["text"]
+    assert out["called"] == []
+    assert platform.paths() == ["dataset/pull", "experiment/create"]
+    assert experiment_spans(collector) == []
+
+
+# ---------------------------------------------------------------------------
+# Content on the experiment span (contract §11: independent of FLASHCAT_CAPTURE_CONTENT, masked, truncated)
+# ---------------------------------------------------------------------------
+
+
+def test_experiment_span_keeps_content_with_capture_off(platform, collector):
+    platform.items = [{"item_key": "it_000000000001", "input": {"question": "call me at 13812345678"}, "expected_output": "x"},
+                      {"item_key": "it_000000000002", "input": "y" * 40000, "expected_output": None}]
+    run_py(HEAD + """
+@genai.workflow("inner")
+def inner(q):
+    return "mail a@b.com"
+ds = fx.pull_dataset("order-regression")
+fx.experiment(name="content", task=lambda inp, cfg: inner(inp), dataset=ds).run()
+genai.flush()
+""", env_for(platform, collector))
+    spans = {s["attrs"]["flashcat.dataset.item_id"]: s for s in experiment_spans(collector)}
+    first = spans["it_000000000001"]["attrs"]
+    assert "13812345678" not in first["gen_ai.input.messages"] and "[REDACTED:phone]" in first["gen_ai.input.messages"]
+    assert "a@b.com" not in first["gen_ai.output.messages"] and "[REDACTED:email]" in first["gen_ai.output.messages"]
+    inner = [s for s in collector.spans() if s["attrs"].get("gen_ai.operation.name") == "invoke_workflow"]
+    assert len(inner) == 2
+    for s in inner:  # Spans inside the task follow the content switch, and carry the marks.
+        assert "gen_ai.input.messages" not in s["attrs"] and "gen_ai.output.messages" not in s["attrs"]
+        assert s["attrs"]["flashcat.experiment.id"] == "12"
+    long = spans["it_000000000002"]["attrs"]
+    text = json.loads(long["gen_ai.input.messages"])[0]["parts"][0]["content"]
+    assert len(text) == 32768 + len("…[truncated]") and long["flashcat.content.input_chars"] == 40000
+    assert long["flashcat.content_truncated"] is True
+
+
+def test_masking_wrapper_masks_experiment_content_with_capture_off():
+    from opentelemetry.sdk.trace import ReadableSpan
+    from flashcat.genai._processors import MaskingConfig, MaskingWrapper
+
+    got = []
+
+    class Sink:
+        def on_end(self, s):
+            got.append(s)
+
+        def on_start(self, *a):
+            pass
+
+    w = MaskingWrapper(Sink(), MaskingConfig(), content_enabled=False)
+    msg = '[{"role":"user","parts":[{"type":"text","content":"13812345678"}]}]'
+    w.on_end(ReadableSpan(name="e", attributes={"flashcat.span.kind": "experiment", "gen_ai.input.messages": msg}))
+    w.on_end(ReadableSpan(name="o", attributes={"gen_ai.input.messages": msg}))
+    assert "[REDACTED:phone]" in got[0].attributes["gen_ai.input.messages"]
+    assert got[1].attributes["gen_ai.input.messages"] == msg  # Unchanged for other spans while capture is off.
+
+
+# ---------------------------------------------------------------------------
+# Main package: marks in ContextEnricher, private scope, no import of the runner
+# ---------------------------------------------------------------------------
+
+
+def test_enricher_writes_and_inherits_marks():
+    from opentelemetry import trace as trace_api
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from flashcat.genai._processors import ContextEnricher
+    from flashcat.genai._semantics import experiment_scope
+
+    mem = InMemorySpanExporter()
+    tp = TracerProvider()
+    tp.add_span_processor(ContextEnricher())
+    tp.add_span_processor(SimpleSpanProcessor(mem))
+    tr = tp.get_tracer("t")
+    with tr.start_as_current_span("outer"):
+        with experiment_scope("12", "it_000000000001"):
+            assert not trace_api.get_current_span().get_span_context().is_valid  # Empty context: no parent.
+            with tr.start_as_current_span("root"):
+                with tr.start_as_current_span("child"):
+                    pass
+            with tr.start_as_current_span("own", attributes={"flashcat.experiment.id": "99"}):
+                pass
+    # Inherited from an in-process parent that carries the marks, without the private keys.
+    with tr.start_as_current_span("p", attributes={"flashcat.experiment.id": "7", "flashcat.dataset.item_id": "it_x"}):
+        with tr.start_as_current_span("c"):
+            pass
+    a = {s.name: s.attributes for s in mem.get_finished_spans()}
+    assert "flashcat.experiment.id" not in a["outer"]
+    assert a["root"]["flashcat.experiment.id"] == "12" and a["root"]["flashcat.dataset.item_id"] == "it_000000000001"
+    assert a["child"]["flashcat.experiment.id"] == "12" and a["child"]["flashcat.dataset.item_id"] == "it_000000000001"
+    assert a["own"]["flashcat.experiment.id"] == "99"
+    assert a["c"]["flashcat.experiment.id"] == "7" and a["c"]["flashcat.dataset.item_id"] == "it_x"
+
+
+def test_main_package_does_not_import_the_runner():
+    p = subprocess.run([sys.executable, "-c", "import sys; from flashcat import genai; "
+                        "print('flashcat.genai.experiments' in sys.modules, 'urllib.request' in sys.modules)"],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.split()[0] == "False"
+
+
+# ---------------------------------------------------------------------------
+# Datasets
+# ---------------------------------------------------------------------------
+
+
+def test_create_dataset_from_csv(platform, no_proxy, monkeypatch, tmp_path):
+    from flashcat.genai import experiments as fx
+
+    monkeypatch.setenv("FLASHCAT_PLATFORM_URL", platform.url + "/")
+    monkeypatch.setenv("FLASHCAT_USER_TOKEN", TOKEN)
+    path = tmp_path / "cases.csv"
+    path.write_text("question,answer,region,unused\n我的包裹到哪了,已到达派送站点,east,1\nrefund?,,west,2\n", encoding="utf-8")
+    ds = fx.create_dataset_from_csv("cases", str(path), input_columns=["question"], expected_output_columns=["answer"],
+                                    metadata_columns=["region"], app="order-ops-agent", description="from csv")
+    assert platform.paths() == ["dataset/create", "dataset/pull"]
+    create = platform.bodies("dataset/create")[0]
+    assert create == {"app": "order-ops-agent", "name": "cases", "description": "from csv", "unit": "run", "items": [
+        {"input": {"question": "我的包裹到哪了"}, "expected_output": "已到达派送站点", "metadata": {"region": "east"}},
+        {"input": {"question": "refund?"}, "expected_output": None, "metadata": {"region": "west"}}]}
+    assert platform.bodies("dataset/pull")[0]["version"] == 1  # The version create returned.
+    assert (ds.id, ds.name, ds.version, len(ds)) == (9, "cases", 1, 2)
+    assert ds.records[0].item_key == "it_000000000a00" and ds.records[0].input == {"question": "我的包裹到哪了"}
+    assert ds.records[1].expected_output is None
+
+    two = tmp_path / "two.csv"
+    two.write_text("q,a,b\nx,1,\n", encoding="utf-8")
+    fx.create_dataset_from_csv("two", str(two), input_columns=["q"], expected_output_columns=["a", "b"], app="order-ops-agent")
+    assert platform.bodies("dataset/create")[1]["items"][0]["expected_output"] == {"a": "1", "b": ""}
+
+    with pytest.raises(ValueError, match="nope"):
+        fx.create_dataset_from_csv("bad", str(path), input_columns=["nope"], app="order-ops-agent")
+    with pytest.raises(ValueError, match="needs an input"):
+        fx.create_dataset("bad", [{"expected_output": "x"}], app="order-ops-agent")
+    assert platform.paths().count("dataset/create") == 2
+
+
+# ---------------------------------------------------------------------------
+# Return values of local evaluators (contract §11, return values)
+# ---------------------------------------------------------------------------
+
+
+def test_return_value_mapping():
+    from flashcat.genai.experiments import EvaluationResult
+    from flashcat.genai.experiments._evaluators import to_result
+
+    def m(v):
+        r = to_result(v)
+        return (r.data_type, r.value, r.label, r.assessment, r.status, r.error)
+
+    assert m(True) == ("boolean", True, "", "pass", "ok", "")
+    assert m(False) == ("boolean", False, "", "fail", "ok", "")
+    assert m(3) == ("numeric", 3, "", "", "ok", "")
+    assert m(0.25) == ("numeric", 0.25, "", "", "ok", "")
+    assert m("polite") == ("categorical", None, "polite", "", "ok", "")
+    assert m({"value": 0.9, "assessment": "pass", "explanation": "close"}) == ("numeric", 0.9, "", "pass", "ok", "")
+    assert to_result({"value": 0.9, "explanation": "close"}).explanation == "close"
+    assert m({"label": "partial", "assessment": "fail"}) == ("categorical", None, "partial", "fail", "ok", "")
+    assert m({"assessment": "pass"}) == ("boolean", 1, "", "pass", "ok", "")
+    assert m({"assessment": "FAIL"}) == ("boolean", 0, "", "fail", "ok", "")
+    assert m(EvaluationResult(assessment="pass", value=2)) == ("numeric", 2, "", "pass", "ok", "")
+    assert m(EvaluationResult(label="x")) == ("categorical", None, "x", "", "ok", "")
+    assert m(None) == ("", None, "", "", "error", "unsupported return type")
+    assert m(object()) == ("", None, "", "", "error", "unsupported return type")
+    assert m([1]) == ("", None, "", "", "error", "unsupported return type")
+    assert m(float("nan"))[4:] == ("error", "non-finite value")
+    assert m({"assessment": "maybe"})[4] == "error"
+    assert m({"explanation": "only text"})[4:] == ("error", "no value, label or assessment")
+    assert m({"error": "judge failed"})[4:] == ("error", "judge failed")
+    assert to_result(True).to_record("exact_match") == {"name": "exact_match", "data_type": "boolean", "value": True,
+                                                        "label": "", "assessment": "pass", "explanation": "", "error": ""}
+
+
+def test_evaluator_names():
+    from flashcat.genai import experiments as fx
+    from flashcat.genai.experiments._evaluators import local_name, normalize_name
+
+    assert normalize_name("Exact Match-2") == "exact_match_2"
+    assert normalize_name("_9check") == "check"
+    assert len(normalize_name("a" * 80)) == 64
+    with pytest.raises(ValueError):
+        normalize_name("__1")
+
+    @fx.evaluator("Answer Matches")
+    def f(i, o, e):
+        return o == e
+
+    assert local_name(f) == "answer_matches" and f(1, 2, 2) is True and f.__name__ == "f"
+    assert local_name(fx.evaluator(lambda i, o, e: True)) == "lambda"
+
+    def exact_match(i, o, e):
+        return True
+
+    ds = _local_dataset()
+    with pytest.raises(ValueError, match="exact_match"):
+        fx.experiment(name="x", task=lambda i, c: i, dataset=ds,
+                      evaluators=[exact_match, fx.evaluator("exact_match")(lambda i, o, e: True)])
+    with pytest.raises(ValueError, match="exact_match"):
+        fx.experiment(name="x", task=lambda i, c: i, dataset=ds, evaluators=[exact_match, fx.RemoteEvaluator("exact_match")])
+    with pytest.raises(ValueError, match="128"):
+        fx.experiment(name="x" * 129, task=lambda i, c: i, dataset=ds)
+    with pytest.raises(ValueError, match="16384"):
+        fx.experiment(name="x", task=lambda i, c: i, dataset=ds, config={"k": "v" * 17000})
+    with pytest.raises(ValueError, match="runs"):
+        fx.experiment(name="x", task=lambda i, c: i, dataset=ds).run(runs=21)
+
+
+# ---------------------------------------------------------------------------
+# HTTP rules: headers, retries on too_many_requests / backend_error / network / 5xx, no retry otherwise
+# ---------------------------------------------------------------------------
+
+
+def _client(platform, sleeps, monkeypatch, **env):
+    from flashcat.genai.experiments._client import Client
+
+    monkeypatch.setenv("FLASHCAT_PLATFORM_URL", platform.url)
+    monkeypatch.setenv("FLASHCAT_USER_TOKEN", TOKEN)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    c = Client.from_env()
+    c._sleep = sleeps.append
+    return c
+
+
+def test_client_retries_only_retryable_errors(platform, no_proxy, monkeypatch):
+    from flashcat.genai.experiments import ExperimentError
+
+    sleeps: list = []
+    c = _client(platform, sleeps, monkeypatch, FLASHCAT_USER_TOKEN_HEADER="X-Custom-Token")
+    platform.queue("experiment/finish", error={"code": "too_many_requests", "message": "slow down"})
+    platform.queue("experiment/finish", status=503, payload=None)
+    assert c.call("experiment/finish", {"experiment_id": 12, "status": "finished"})["experiment"]["status"] == "finished"
+    assert sleeps == [2.0, 8.0] and len(platform.requests) == 3
+    assert platform.requests[0]["headers"]["x-custom-token"] == TOKEN and "x-user-token" not in platform.requests[0]["headers"]
+
+    platform.requests.clear()
+    sleeps.clear()
+    platform.queue("experiment/finish", error={"code": "forbidden", "message": "no write permission", "hint": "ask an admin"})
+    with pytest.raises(ExperimentError) as ei:
+        c.call("experiment/finish", {})
+    assert (ei.value.code, ei.value.message, ei.value.hint) == ("forbidden", "no write permission", "ask an admin")
+    assert len(platform.requests) == 1 and sleeps == []
+
+    platform.requests.clear()
+    platform.queue("experiment/finish", err="license expired")
+    with pytest.raises(ExperimentError, match="license expired"):
+        c.call("experiment/finish", {})
+    platform.queue("experiment/finish", status=401, payload=None, err="unauthorized")
+    with pytest.raises(ExperimentError, match="401") as ei:
+        c.call("experiment/finish", {})
+    assert TOKEN not in str(ei.value)
+    assert len(platform.requests) == 2 and sleeps == []
+
+    platform.requests.clear()
+    for _ in range(4):
+        platform.queue("experiment/evaluate", error={"code": "backend_error", "message": "model failed"})
+    with pytest.raises(ExperimentError) as ei:
+        c.call("experiment/evaluate", {})
+    assert ei.value.code == "backend_error" and len(platform.requests) == 4 and sleeps == [2.0, 8.0, 30.0]
+
+
+def test_client_retries_network_errors(no_proxy, monkeypatch):
+    from flashcat.genai.experiments import ExperimentError
+    from flashcat.genai.experiments._client import Client
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()  # Nothing listens on the port: connection refused.
+    sleeps: list = []
+    c = Client(f"http://127.0.0.1:{port}", TOKEN, sleep=sleeps.append)
+    with pytest.raises(ExperimentError) as ei:
+        c.call("dataset/pull", {})
+    assert ei.value.code == "network_error" and sleeps == [2.0, 8.0, 30.0] and TOKEN not in str(ei.value)
+
+
+def test_async_task_and_evaluator_are_awaited():
+    from flashcat.genai.experiments._runner import _accepts_one_arg, _resolve
+
+    async def coro():
+        return 5
+
+    assert _resolve(coro()) == 5 and _resolve(3) == 3
+    assert _accepts_one_arg(lambda x: x) and not _accepts_one_arg(lambda x, c: x) and not _accepts_one_arg(lambda *a: a)

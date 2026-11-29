@@ -136,6 +136,7 @@ When the switch is on (the default, §1), HTTP requests sent while an instrument
 - The attributes are `gen_ai.conversation.id` (preserve an existing value on the span), `user.id`, and `flashcat.tag.<k>`.
 - Child spans also inherit these three kinds of attributes when the parent span is in the same process and carries them. This works in environments such as Java Agent, where the application and processor use different class loaders and private Context keys cannot pass between them.
 - **Baggage is off by default** because it travels downstream in HTTP headers, including to model providers. Set `propagate=true` to write baggage with the keys `gen_ai.conversation.id` and `user.id`.
+- The experiment marks `flashcat.experiment.id` and `flashcat.dataset.item_id` (§11) are handled in the same place, with the same inheritance from an in-process parent.
 - `orphan_inference_spans` counts spans with no parent and with `gen_ai.operation.name` set to `chat / text_completion / generate_content / embeddings` at span start.
 
 ### 5.1 AI root marker
@@ -157,7 +158,7 @@ Masking and truncation apply only in Flashcat's own export pipeline, after spans
 | Layer | Rule |
 |---|---|
 | L1 Key name | Replace string values with `[REDACTED]` when the final segment of the attribute key (split on `.`, `_`, or `-`) matches `authorization / api_key / apikey / password / passwd / secret / client_secret / token / access_token / refresh_token / auth_token / cookie / set_cookie / private_key` (an `_` in a pattern can be replaced with `-` or omitted). Keys such as `gen_ai.usage.input_tokens` must remain unaffected |
-| L2 Content | When content capture is enabled, apply the following replacements in order to the first 256 KiB of `gen_ai.input.messages / gen_ai.output.messages / gen_ai.system_instructions / gen_ai.tool.call.arguments / gen_ai.tool.call.result / gen_ai.retrieval.query.text / gen_ai.retrieval.documents`. Email addresses → `[REDACTED:email]`, national ID numbers → `[REDACTED:id_card]`, bank card numbers → `[REDACTED:bank_card]`, mobile phone numbers → `[REDACTED:phone]`. The regular expressions and their order match `DEFAULT_PATTERNS` in Python's `_processors.py` exactly |
+| L2 Content | When content capture is enabled, and always on experiment spans (`flashcat.span.kind=experiment`, §11), apply the following replacements in order to the first 256 KiB of `gen_ai.input.messages / gen_ai.output.messages / gen_ai.system_instructions / gen_ai.tool.call.arguments / gen_ai.tool.call.result / gen_ai.retrieval.query.text / gen_ai.retrieval.documents`. Email addresses → `[REDACTED:email]`, national ID numbers → `[REDACTED:id_card]`, bank card numbers → `[REDACTED:bank_card]`, mobile phone numbers → `[REDACTED:phone]`. The regular expressions and their order match `DEFAULT_PATTERNS` in Python's `_processors.py` exactly |
 | L3 Truncation | If a single string attribute exceeds 512 KiB in UTF-8 bytes, truncate it at a valid character boundary and set `flashcat.content_truncated=true` |
 
 Additional custom rules can specify a name, regular expression, and replacement text. Diagnostics include the `masked_spans` and `truncated_spans` counters.
@@ -281,3 +282,77 @@ Masking and truncation follow §6: L1 by key name and L3 truncation on every str
 **Export.** A private `LoggerProvider`, never set as the global provider so the application's own logging is untouched, with a batch processor and an OTLP/HTTP protobuf log exporter. It is created on the first `score()` call, also in scenario C (the existing exporter there sends traces, not logs). Its resource is the trace provider's resource when that is an SDK provider (so the score's application matches the spans), otherwise the scenario A resource. Endpoint (§1): `FLASHCAT_LOGS_ENDPOINT`, then `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, then the traces endpoint with `/v1/traces` replaced by `/v1/logs`. Credentials, gzip, the timeout, bounded retries during shutdown and the counting layer are the same as for spans (§3), and export requests never carry a `traceparent`. `score()` returns `False` and counts in `scores.dropped_unavailable`, with the reason in `scores.pipeline`, when `init` was not called (`not_initialized`), the disable switch is on (`disabled`), `exporter` is `none` (also after init turned export off for a missing application name: `exporter_none`), there is no logs endpoint (`no_endpoint`) or no credentials (`no_api_key`), or shutdown has begun (`shut_down`). The settings of §1 that turn features on or off (code location, traceparent, content capture) do not affect `score()`.
 
 **Diagnostics.** `scores` (§8): `sent`, `dropped_no_subject`, `dropped_invalid`, `dropped_unavailable`, `source_replaced`, `metadata_dropped`, `pipeline` (`active` or the reason above) and `export` (`ok` counts accepted log records, `network`, `http_<code>`, `dropped_timeout`, `rejected_log_records`, `last_error`). The field is absent until `score()` is called.
+
+## 11. Experiments
+
+An experiment runs the application over a platform dataset on the developer's machine (or in CI) and reports one result per sample. Python first (since 0.5.0). The runner lives in the subpackage `flashcat.genai.experiments`, which the main package never imports, and uses only the standard library. Applications in production use the main package as before; the only addition there is the handling of two experiment marks at span start.
+
+### 11.1 Experiment marks
+
+The runner stores the experiment ID and the sample's `item_key` under private Context keys. **At span start** the session processor (§5) writes them to every new span in that scope; when the keys are absent it copies them from an in-process parent span that carries the attributes. A value already on the span is kept.
+
+| Attribute | Where | Value |
+|---|---|---|
+| `flashcat.experiment.id` | The experiment span and every span started inside it | The platform's numeric experiment ID as a decimal string, such as `"12"` |
+| `flashcat.dataset.item_id` | Same | The sample's `item_key` (`it_` and 12 lowercase hex digits) |
+| `flashcat.span.kind` | Experiment span only | `experiment` |
+| `flashcat.experiment.run_index` | Experiment span only | Which repetition of the sample, from 1 (int) |
+| `flashcat.experiment.name`, `flashcat.dataset.name` | Experiment span only | Experiment name, dataset name |
+| `gen_ai.input.messages`, `gen_ai.output.messages` | Experiment span only | The sample input and the task's return value, written like the input and output of the `workflow` / `agent` decorators (§4): one text message holding the JSON text of the value (strings as they are), truncated at 32768 characters with `flashcat.content.input_chars` / `output_chars`. Written **whatever the content capture switch says**; L2 masking always applies to them (§6) |
+
+- **One trace per record.** The experiment span is started in an empty Context, so it has no parent even when `run()` is called inside a span or `session()`. Model and tool spans the task creates are its descendants and carry the two marks. With several worker threads each record has its own Context, so marks never cross records.
+- If the task raises, the experiment span gets status `ERROR` and an exception event, and no output.
+- Local evaluators run after the experiment span ends, still under the marks, so a model call they make is a separate trace that stays out of production views.
+- Marks travel within the process only. Spans from threads the application starts without passing the Context, and spans of services the task calls, carry no marks; use a non-production `FLASHCAT_ENVIRONMENT` for experiments. The runner warns when the environment is `prod`.
+
+### 11.2 Configuration
+
+| Setting | Environment variable | Default |
+|---|---|---|
+| Platform address | `FLASHCAT_PLATFORM_URL` | None; required by the runner |
+| Personal token | `FLASHCAT_USER_TOKEN` | None; required by the runner. The platform must have token authentication enabled |
+| Token header name | `FLASHCAT_USER_TOKEN_HEADER` | `X-User-Token` |
+
+Spans still go out with `FLASHCAT_ENDPOINT` and `FLASHCAT_API_KEY` (§1). The runner calls `init()` itself when the script has not. Without the platform address or the token, `run()`, `pull_dataset()` and `create_dataset()` raise before sending any request.
+
+### 11.3 Platform API
+
+`POST <FLASHCAT_PLATFORM_URL>/api/n9e-plus/agentobs/<path>` with `Content-Type: application/json` and the token header. Timeout 30 seconds, 70 seconds for `experiment/evaluate`. Responses are `{"dat": ..., "err": ""}`:
+
+- A non-empty `err` (authentication, license, permission) and HTTP 4xx fail at once.
+- Business errors are `dat.error = {"code", "message", "hint"}`. `too_many_requests` and `backend_error` are retried after 2, 8 and 30 seconds; network errors and HTTP 5xx are retried the same way; any other code fails at once. Errors surface as `ExperimentError` with `code`, `message` and `hint`.
+
+| Path | Request | Response (`dat`) |
+|---|---|---|
+| `dataset/pull` | `{"app", "name", "version": 0, "page": 1, "limit": 500}`; `version` 0 is the latest. Later pages repeat the version the first page returned | `{"dataset": {"id", "app", "name", "unit", "version", "items", "description"}, "items": [sample], "total", "has_more"}`; a sample is `{"item_key", "input", "expected_output", "metadata", ...}` |
+| `dataset/create` | `{"app", "name", "description", "unit": "run", "items": [{"input", "expected_output", "metadata"}]}` | `{"dataset": {...}, "added", "skipped_duplicate", "skipped_too_large"}`; the runner then pulls the returned version to get the item keys |
+| `experiment/create` | `{"app", "env", "dataset_id", "dataset_version", "name", "description", "config", "code_ref", "sdk": "python/<version>", "runs", "items", "evaluators": [{"name", "kind": "local" \| "platform"}]}` | `{"experiment": {"id", ...}, "url", "evaluators": [...], "hints": [...]}` |
+| `experiment/evaluate` | `{"experiment_id", "item_key", "run_index", "trace_id", "span_id", "evaluator", "input", "output"}`, once per platform evaluator and record | `{"score": {"name", "evaluator_id", "version", "data_type", "value", "label", "assessment", "explanation", "status", "status_reason", "score_id"}}` |
+| `experiment/record/add` | `{"experiment_id", "records": [{"item_key", "run_index", "trace_id", "span_id", "status": "ok" \| "error", "error", "duration_ms", "evaluations": [{"name", "data_type", "value", "label", "assessment", "explanation", "error"}]}]}`; `evaluations` holds local evaluators only | `{"accepted", "duplicates", "rejected": [{"index", "code", "message"}], "scores_accepted", "scores_rejected"}` |
+| `experiment/finish` | `{"experiment_id", "status": "finished" \| "failed", "error", "summary_evaluations": [{"name", "value", "label", "assessment", "explanation"}]}` | `{"experiment": {...}, "summary": {...}}` |
+
+`env` is the configured environment (§1), `code_ref` is `git rev-parse --short HEAD` (empty when that fails), and `items` is the number of samples after `sample_size`. `trace_id` and `span_id` are those of the experiment span, as 32 and 16 lowercase hex digits. Recording is idempotent per experiment, `item_key` and `run_index`.
+
+### 11.4 Run order
+
+1. Check `FLASHCAT_PLATFORM_URL` and `FLASHCAT_USER_TOKEN`; call `init()` if needed.
+2. `experiment/create`. A refusal (unknown or unsupported evaluator, no permission) raises before the first record runs.
+3. Log the returned hints, and a warning when content capture is off (spans inside the task then have no content) or the environment is `prod`.
+4. Run each sample `runs` times with `jobs` threads, each record in its own experiment span (§11.1). `duration_ms` is the task's wall time. A task error is recorded as `status = error`, `error = "<type>: <message>"` (at most 1024 characters) and the run continues; with `raise_errors=True` the run stops, the experiment is finished as `failed` and the error is raised.
+5. For each successful record, run the local evaluators (an exception is recorded as an evaluator error), then call `experiment/evaluate` for each platform evaluator. Evaluators are skipped for failed records. Records go to `experiment/record/add` in batches, at least every 2 seconds.
+6. `flush()` the spans, run the summary evaluators, then `experiment/finish`. If the runner itself fails or is interrupted, it still finishes the experiment as `failed` before re-raising; a killed process is closed by the platform after a period without records.
+7. Print a summary to stderr: per evaluator the pass rate with numerator and denominator, the average for numeric results, errors, and the experiment URL.
+
+### 11.5 Local evaluator results
+
+Names come from the function name, or `evaluator("name")`, normalized to `^[a-z][a-z0-9_]{0,63}$` (lower case, other characters become `_`, leading non-letters and trailing underscores dropped). Names must be unique across local and platform evaluators.
+
+| Return value | `data_type` | `value` / `label` | `assessment` |
+|---|---|---|---|
+| `bool` | `boolean` | `value` `true` / `false` | `pass` / `fail` |
+| `int` / `float` (not `bool`, finite) | `numeric` | `value` | Empty |
+| `str` | `categorical` | `label` | Empty |
+| `dict` or `EvaluationResult` | `numeric` with a `value` (`boolean` when the value is a `bool`), else `categorical` with a `label`, else `boolean` with only an `assessment` (`value` 1 / 0) | As given | As given: `pass`, `fail` or empty; `explanation` as given |
+| `None` or anything else | — | — | Recorded as an error, `unsupported return type` |
+
+Not in this version: deferred platform evaluators that look at the whole run (`wait_timeout` is accepted and not used yet), passing marks across processes, and replaying recorded tool results.

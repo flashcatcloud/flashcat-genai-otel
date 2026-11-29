@@ -30,7 +30,7 @@ from opentelemetry.util.genai.types import (
     TextPart,
 )
 
-from ._processors import CONV_KEY, TAGS_KEY, TRUNCATED_ATTR, USER_KEY
+from ._processors import CONV_KEY, EXPERIMENT_KEY, ITEM_KEY, TAGS_KEY, TRUNCATED_ATTR, USER_KEY
 
 logger = logging.getLogger("flashcat.genai")
 F = TypeVar("F", bound=Callable[..., Any])
@@ -705,6 +705,22 @@ def session(
             ctx = baggage.set_baggage("gen_ai.conversation.id", str(conversation_id), ctx)
         if user_id:
             ctx = baggage.set_baggage("user.id", str(user_id), ctx)
+    token = otel_context.attach(ctx)
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
+
+
+@contextlib.contextmanager
+def experiment_scope(experiment_id: str, item_key: str) -> Iterator[None]:
+    """Private, for flashcat.genai.experiments: attach an empty context that carries only the experiment marks.
+
+    Starting from an empty context makes the next span a new trace root, outside any span or session() around the caller.
+    ContextEnricher writes the marks on every span started inside (contract §11).
+    """
+    ctx = otel_context.set_value(EXPERIMENT_KEY, str(experiment_id), otel_context.Context())
+    ctx = otel_context.set_value(ITEM_KEY, str(item_key), ctx)
     token = otel_context.attach(ctx)
     try:
         yield

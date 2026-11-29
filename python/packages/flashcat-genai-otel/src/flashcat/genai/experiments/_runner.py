@@ -1,0 +1,494 @@
+"""The experiment runner (contract §11): create the experiment, run every record in its own trace, evaluate, report, finish.
+
+Each record runs inside an experiment span that is the root of a new trace. The span and every span started inside it
+carry flashcat.experiment.id and flashcat.dataset.item_id, which keep experiment runs out of production views.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Mapping, Sequence
+
+from opentelemetry import trace as trace_api
+from opentelemetry.trace import Status, StatusCode
+from opentelemetry.util.genai.types import InputMessage, OutputMessage
+from opentelemetry.util.genai.utils import gen_ai_json_dumps
+
+from .._processors import EXPERIMENT_ATTR, ITEM_ATTR, TRUNCATED_ATTR
+from .._semantics import INPUT_CHARS_ATTR, OUTPUT_CHARS_ATTR, _messages, experiment_scope
+from ..version import __version__
+from ._client import EVALUATE_TIMEOUT_S, Client, ExperimentError
+from ._dataset import Dataset, Record
+from ._evaluators import (EvaluationResult, RemoteEvaluator, error_result, exception_text, from_platform, local_name,
+                          to_result)
+
+logger = logging.getLogger("flashcat.genai.experiments")
+
+SCOPE = "flashcat.genai.experiments"
+KIND_ATTR = "flashcat.span.kind"
+RUN_INDEX_ATTR = "flashcat.experiment.run_index"
+EXPERIMENT_NAME_ATTR = "flashcat.experiment.name"
+DATASET_NAME_ATTR = "flashcat.dataset.name"
+INPUT_ATTR = "gen_ai.input.messages"
+OUTPUT_ATTR = "gen_ai.output.messages"
+
+MAX_RUNS = 20
+MAX_CONFIG_BYTES = 16 * 1024
+RECORD_BATCH = 20  # Records per record/add call; the platform accepts up to record_batch_max (default 100).
+REPORT_INTERVAL_S = 2.0  # Report what is pending at least this often, so the experiment page shows progress.
+FLUSH_TIMEOUT_S = 10.0
+
+
+@dataclass
+class Row:
+    """One record: one sample run once."""
+
+    item_key: str
+    run_index: int
+    trace_id: str
+    span_id: str
+    input: Any
+    output: Any
+    expected_output: Any
+    evaluations: dict[str, EvaluationResult] = field(default_factory=dict)
+    error: str = ""
+    duration_ms: int = 0
+
+
+@dataclass
+class ExperimentResults:
+    experiment_id: int
+    url: str
+    rows: list[Row]
+    summary: dict = field(default_factory=dict)
+    summary_evaluations: dict[str, EvaluationResult] = field(default_factory=dict)
+
+
+def _accepts_one_arg(fn: Callable) -> bool:
+    """True when fn takes exactly one positional argument, so task(input_data) works as well as task(input_data, config)."""
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == p.VAR_POSITIONAL for p in params):
+        return False
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    return len(positional) == 1
+
+
+def _resolve(value: Any) -> Any:
+    """Await an awaitable returned by an async task or evaluator, in a fresh event loop of the worker thread."""
+    if inspect.isawaitable(value):
+        async def wait() -> Any:
+            return await value
+
+        return asyncio.run(wait())
+    return value
+
+
+def _content_attrs(value: Any, output: bool) -> dict:
+    """The same input / output attributes the workflow and agent decorators write, regardless of the content switch."""
+    cls, role, key, chars = (OutputMessage, "assistant", OUTPUT_ATTR, OUTPUT_CHARS_ATTR) if output else (
+        InputMessage, "user", INPUT_ATTR, INPUT_CHARS_ATTR)
+    msgs, orig = _messages(value, role, cls, structured=False)
+    attrs: dict[str, Any] = {key: gen_ai_json_dumps([asdict(m) for m in msgs])}
+    if orig is not None:
+        attrs[chars] = orig
+        attrs[TRUNCATED_ATTR] = True
+    return attrs
+
+
+def _code_ref() -> str:
+    try:
+        p = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=5)
+    except Exception:  # noqa: BLE001  No git, or not a repository.
+        return ""
+    return p.stdout.strip()[:128] if p.returncode == 0 else ""
+
+
+class _Reporter:
+    """Collect finished records on the calling thread and send them in batches with experiment/record/add."""
+
+    def __init__(self, client: Client, experiment_id: int, local_names: Sequence[str]) -> None:
+        self._client, self._id, self._local = client, experiment_id, list(local_names)
+        self._pending: list[dict] = []
+        self._last = time.monotonic()
+        self.failed = 0
+        self._warned: set[str] = set()
+
+    def add(self, row: Row) -> None:
+        self._pending.append({
+            "item_key": row.item_key, "run_index": row.run_index, "trace_id": row.trace_id, "span_id": row.span_id,
+            "status": "error" if row.error else "ok", "error": row.error, "duration_ms": row.duration_ms,
+            "evaluations": [] if row.error else [row.evaluations[n].to_record(n) for n in self._local if n in row.evaluations],
+        })
+        if len(self._pending) >= RECORD_BATCH or time.monotonic() - self._last >= REPORT_INTERVAL_S:
+            self.flush()
+
+    def flush(self) -> None:
+        while self._pending:
+            chunk = self._pending[:RECORD_BATCH]
+            del self._pending[:RECORD_BATCH]
+            try:
+                dat = self._client.call("experiment/record/add", {"experiment_id": self._id, "records": chunk}) or {}
+            except ExperimentError as e:
+                self.failed += len(chunk)
+                self._warn(f"call:{e.code}", "flashcat experiments: %d record(s) not reported: %s", len(chunk), e)
+                continue
+            finally:
+                self._last = time.monotonic()
+            for r in dat.get("rejected") or []:
+                self.failed += 1
+                self._warn(f"rejected:{r.get('code')}", "flashcat experiments: record rejected: %s: %s", r.get("code"), r.get("message"))
+            for r in dat.get("scores_rejected") or []:
+                self._warn(f"score:{r.get('code')}", "flashcat experiments: evaluation result rejected: %s", r)
+
+    def _warn(self, key: str, msg: str, *args: Any) -> None:
+        if key not in self._warned:
+            self._warned.add(key)
+            logger.warning(msg, *args)
+
+
+class Experiment:
+    """An experiment definition. run() creates the experiment on the platform, runs it and returns the results."""
+
+    def __init__(self, name: str, task: Callable, dataset: Dataset, evaluators: Sequence[Any] = (),
+                 summary_evaluators: Sequence[Callable] = (), config: Mapping[str, Any] | None = None,
+                 description: str = "") -> None:
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 128:
+            raise ValueError("experiment name must be 1 to 128 characters")
+        if not callable(task):
+            raise TypeError("task must be a function: task(input_data, config) -> output")
+        if not isinstance(dataset, Dataset) or not dataset.id:
+            raise TypeError("dataset must come from pull_dataset(), create_dataset() or create_dataset_from_csv()")
+        if config is not None and not isinstance(config, Mapping):
+            raise TypeError("config must be a dict")
+        cfg = dict(config or {})
+        try:
+            size = len(json.dumps(cfg, ensure_ascii=False).encode("utf-8"))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"config must be JSON-serializable: {e}") from None
+        if size > MAX_CONFIG_BYTES:
+            raise ValueError(f"config is {size} bytes; the platform keeps at most {MAX_CONFIG_BYTES}")
+        self.name, self.task, self.dataset, self.config = name.strip(), task, dataset, cfg
+        self.description = description or ""
+        self._local: list[tuple[str, Callable]] = []
+        self._remote: list[str] = []
+        for ev in evaluators or ():
+            if isinstance(ev, RemoteEvaluator):
+                self._remote.append(ev.name)
+            elif callable(ev):
+                self._local.append((local_name(ev), ev))
+            else:
+                raise TypeError(f"evaluators take functions and RemoteEvaluator, got {type(ev).__name__}")
+        names = [n for n, _ in self._local] + self._remote
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            raise ValueError(f"evaluator names must be unique, repeated: {', '.join(dupes)}")
+        self._summary: list[tuple[str, Callable]] = []
+        for fn in summary_evaluators or ():
+            if not callable(fn):
+                raise TypeError("summary_evaluators take functions")
+            self._summary.append((local_name(fn), fn))
+        snames = [n for n, _ in self._summary]
+        if len(set(snames)) != len(snames):
+            raise ValueError("summary evaluator names must be unique")
+        self._one_arg_task = _accepts_one_arg(task)
+        self._async_task = inspect.iscoroutinefunction(task)
+        self.id: int | None = None
+        self.url = ""
+        self.evaluators: list[dict] = []  # As pinned by the platform at create.
+        self.results: ExperimentResults | None = None
+        self._client: Client | None = None
+
+    # ---- run ----
+
+    def run(self, jobs: int = 1, runs: int = 1, raise_errors: bool = False, sample_size: int | None = None,
+            wait_timeout: float = 120) -> ExperimentResults:
+        """Run the task on every sample (runs times each) with jobs threads and return the results.
+
+        A task error marks that record as failed and the run continues; with raise_errors=True the run stops, the
+        experiment is finished as failed and the error is raised. wait_timeout is accepted for deferred platform
+        evaluators, which a later version adds; nothing waits for it yet.
+        """
+        for arg, v, lo in (("jobs", jobs, 1), ("runs", runs, 1)):
+            if isinstance(v, bool) or not isinstance(v, int) or v < lo:
+                raise ValueError(f"{arg} must be an integer >= {lo}")
+        if runs > MAX_RUNS:
+            raise ValueError(f"runs must be at most {MAX_RUNS}")
+        if sample_size is not None and (isinstance(sample_size, bool) or not isinstance(sample_size, int) or sample_size < 1):
+            raise ValueError("sample_size must be None or an integer >= 1")
+        if isinstance(wait_timeout, bool) or not isinstance(wait_timeout, (int, float)) or wait_timeout < 0:
+            raise ValueError("wait_timeout must be a number of seconds >= 0")
+
+        client = Client.from_env()  # Raises before any request when the platform URL or the token is missing.
+        self._client = client
+        from .. import _state, diagnostics, init  # noqa: PLC0415
+
+        if not _state.get("initialized"):
+            init()
+        diag = diagnostics()
+        settings = _state.get("settings")
+        env = getattr(settings, "environment", None) or "prod"
+        records = list(self.dataset.records[:sample_size] if sample_size else self.dataset.records)
+        if not records:
+            raise ExperimentError(f"dataset {self.dataset.name!r} has no records")
+
+        dat = client.call("experiment/create", {
+            "app": self.dataset.app, "env": env, "dataset_id": self.dataset.id, "dataset_version": self.dataset.version,
+            "name": self.name, "description": self.description, "config": self.config, "code_ref": _code_ref(),
+            "sdk": f"python/{__version__}", "runs": runs, "items": len(records),
+            "evaluators": [{"name": n, "kind": "local"} for n, _ in self._local]
+                          + [{"name": n, "kind": "platform"} for n in self._remote],
+        }) or {}
+        exp = dat.get("experiment") or {}
+        try:
+            self.id = int(exp["id"])
+        except (KeyError, TypeError, ValueError):
+            raise ExperimentError("experiment/create returned no experiment id", code="bad_response") from None
+        self.url = str(dat.get("url") or "")
+        self.evaluators = list(dat.get("evaluators") or [])
+        self._warn_setup(dat.get("hints") or [], diag, settings, env)
+
+        try:
+            rows, aborted, failed_reports = self._run_records(client, records, jobs, runs, raise_errors)
+            from .. import flush  # noqa: PLC0415
+
+            flush(FLUSH_TIMEOUT_S)  # Send the spans before finishing, so the platform's summary sees most runs.
+            summary_results = self._run_summary(rows)
+        except BaseException as e:  # The runner itself failed or was interrupted: close the experiment, then re-raise.
+            self._finish(client, "failed", f"runner stopped: {exception_text(e, 900)}", [])
+            raise
+        status = "failed" if aborted is not None else "finished"
+        error = f"aborted on a task error: {exception_text(aborted, 900)}" if aborted is not None else ""
+        fin = self._finish(client, status, error, [
+            {"name": n, "value": r.value, "label": r.label, "assessment": r.assessment, "explanation": r.explanation}
+            for n, r in summary_results.items() if r.status == "ok"])
+        self.results = ExperimentResults(experiment_id=self.id, url=self.url, rows=rows,
+                                         summary=dict(fin.get("summary") or {}), summary_evaluations=summary_results)
+        self._print_summary(rows, status, failed_reports)
+        if aborted is not None:
+            raise aborted
+        return self.results
+
+    def _warn_setup(self, hints: Sequence[Any], diag: Mapping[str, Any], settings: Any, env: str) -> None:
+        for h in hints:
+            logger.warning("flashcat experiments: %s", h)
+        if getattr(settings, "capture_content", False) is False:
+            logger.warning("flashcat experiments: content capture is off (FLASHCAT_CAPTURE_CONTENT); the experiment span "
+                           "keeps the sample input and the task output, but model and tool spans inside the task have no "
+                           "content. Set FLASHCAT_CAPTURE_CONTENT=span to see every step")
+        if env == "prod":
+            logger.warning("flashcat experiments: FLASHCAT_ENVIRONMENT is prod; spans the experiment marks cannot reach "
+                           "(threads started by the application without its context) would count as production traffic. "
+                           "Use a non-production environment name for experiments")
+        if not diag.get("enabled"):
+            logger.warning("flashcat experiments: span export is not enabled (check FLASHCAT_ENDPOINT and FLASHCAT_API_KEY); "
+                           "the experiment page will have results but no traces")
+        service = diag.get("service_name")
+        if service and service != self.dataset.app:
+            logger.warning("flashcat experiments: the dataset belongs to %r but spans are sent as %r", self.dataset.app, service)
+
+    def _run_records(self, client: Client, records: list[Record], jobs: int, runs: int,
+                     raise_errors: bool) -> tuple[list[Row], BaseException | None, int]:
+        units = [(rec, i) for rec in records for i in range(1, runs + 1)]
+        rows: list[Row | None] = [None] * len(units)
+        reporter = _Reporter(client, self.id or 0, [n for n, _ in self._local])
+        aborted: BaseException | None = None
+
+        def done(idx: int, row: Row, exc: BaseException | None) -> bool:
+            rows[idx] = row
+            reporter.add(row)
+            return exc is not None and raise_errors
+
+        if jobs == 1 and not self._async_task:
+            for idx, (rec, run_index) in enumerate(units):
+                row, exc = self._run_one(rec, run_index)
+                if done(idx, row, exc):
+                    aborted = exc
+                    break
+        else:
+            pool = ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="flashcat-experiment")
+            try:
+                futures = {pool.submit(self._run_one, rec, run_index): idx for idx, (rec, run_index) in enumerate(units)}
+                for f in as_completed(futures):
+                    row, exc = f.result()
+                    if done(futures[f], row, exc):
+                        aborted = exc
+                        break
+                if aborted is not None:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    for f, idx in futures.items():  # Records that were already running when the run stopped.
+                        if rows[idx] is None and f.done() and not f.cancelled() and f.exception() is None:
+                            done(idx, *f.result())
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+        reporter.flush()
+        return [r for r in rows if r is not None], aborted, reporter.failed
+
+    def _run_one(self, rec: Record, run_index: int) -> tuple[Row, BaseException | None]:
+        """Run one record in its own trace and evaluate it. Runs on a worker thread when jobs > 1."""
+        exp_id = str(self.id)
+        attrs: dict[str, Any] = {
+            KIND_ATTR: "experiment", EXPERIMENT_ATTR: exp_id, ITEM_ATTR: rec.item_key, RUN_INDEX_ATTR: run_index,
+            EXPERIMENT_NAME_ATTR: self.name, DATASET_NAME_ATTR: self.dataset.name,
+        }
+        try:
+            attrs.update(_content_attrs(rec.input, output=False))
+        except Exception:  # noqa: BLE001
+            pass
+        output, exc, error = None, None, ""
+        tracer = trace_api.get_tracer(SCOPE, __version__)
+        with experiment_scope(exp_id, rec.item_key):
+            with tracer.start_as_current_span(f"experiment {self.name}", attributes=attrs, record_exception=False,
+                                              set_status_on_exception=False) as span:
+                sc = span.get_span_context()
+                started = time.perf_counter()
+                try:
+                    out = self.task(rec.input) if self._one_arg_task else self.task(rec.input, self.config)
+                    output = _resolve(out)
+                except Exception as e:  # noqa: BLE001  A task error marks this record; the run goes on.
+                    exc, error = e, exception_text(e)
+                    span.record_exception(e)
+                    span.set_status(Status(StatusCode.ERROR, error))
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                if exc is None:
+                    try:
+                        span.set_attributes(_content_attrs(output, output=True))
+                    except Exception:  # noqa: BLE001
+                        pass
+            row = Row(item_key=rec.item_key, run_index=run_index, trace_id=format(sc.trace_id, "032x"),
+                      span_id=format(sc.span_id, "016x"), input=rec.input, output=output,
+                      expected_output=rec.expected_output, error=error, duration_ms=duration_ms)
+            # Evaluators run after the experiment span ends, still under the marks: any span they start (a model call
+            # made by an evaluator) is a separate trace that stays out of production views.
+            row.evaluations = self._evaluate(row) if exc is None else {
+                n: EvaluationResult(status="skipped", status_reason="task_error") for n in self._names()}
+        return row, exc
+
+    def _names(self) -> list[str]:
+        return [n for n, _ in self._local] + self._remote
+
+    def _evaluate(self, row: Row) -> dict[str, EvaluationResult]:
+        out: dict[str, EvaluationResult] = {}
+        for name, fn in self._local:
+            try:
+                out[name] = to_result(_resolve(fn(row.input, row.output, row.expected_output)))
+            except Exception as e:  # noqa: BLE001
+                out[name] = error_result(exception_text(e))
+        if self._remote and self._client is not None:
+            for name in self._remote:
+                try:
+                    dat = self._client.call("experiment/evaluate", {
+                        "experiment_id": self.id, "item_key": row.item_key, "run_index": row.run_index,
+                        "trace_id": row.trace_id, "span_id": row.span_id, "evaluator": name,
+                        "input": row.input, "output": row.output,
+                    }, timeout=EVALUATE_TIMEOUT_S) or {}
+                    out[name] = from_platform(dat.get("score") or {})
+                except ExperimentError as e:
+                    _warn_once(f"evaluate:{name}:{e.code}", "flashcat experiments: platform evaluator %s failed: %s", name, e)
+                    out[name] = EvaluationResult(error=str(e)[:1024], status="error", status_reason=e.code)
+        return out
+
+    def _run_summary(self, rows: list[Row]) -> dict[str, EvaluationResult]:
+        if not self._summary:
+            return {}
+        inputs = [r.input for r in rows]
+        outputs = [r.output for r in rows]
+        expected = [r.expected_output for r in rows]
+        evaluations = {n: [r.evaluations.get(n, EvaluationResult()) for r in rows] for n in self._names()}
+        out: dict[str, EvaluationResult] = {}
+        with experiment_scope(str(self.id), ""):
+            for name, fn in self._summary:
+                try:
+                    out[name] = to_result(_resolve(fn(inputs, outputs, expected, evaluations)))
+                except Exception as e:  # noqa: BLE001
+                    out[name] = error_result(exception_text(e))
+                if out[name].status == "error":
+                    logger.warning("flashcat experiments: summary evaluator %s failed: %s", name, out[name].error)
+        return out
+
+    def _finish(self, client: Client, status: str, error: str, summary_evaluations: list[dict]) -> dict:
+        try:
+            return client.call("experiment/finish", {"experiment_id": self.id, "status": status, "error": error,
+                                                     "summary_evaluations": summary_evaluations}) or {}
+        except ExperimentError as e:
+            logger.warning("flashcat experiments: could not finish experiment %s: %s (the platform closes it after "
+                           "a period without records)", self.id, e)
+            return {}
+
+    def _print_summary(self, rows: list[Row], status: str, failed_reports: int) -> None:
+        try:
+            print(format_summary(self.name, self.id, self.url, rows, self._local, self._remote, status, failed_reports),
+                  file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def format_summary(name: str, experiment_id: Any, url: str, rows: list[Row], local: Sequence[tuple[str, Any]],
+                   remote: Sequence[str], status: str, failed_reports: int = 0) -> str:
+    errors = sum(1 for r in rows if r.error)
+    lines = [f"Experiment {name!r} #{experiment_id} {status}: {len(rows)} record(s), {errors} task error(s)"]
+    evaluated = [r for r in rows if not r.error]
+    for ename, kind in [(n, "local") for n, _ in local] + [(n, "platform") for n in remote]:
+        results = [r.evaluations[ename] for r in evaluated if ename in r.evaluations]
+        ok = [x for x in results if x.status in ("ok", "")]
+        failed = sum(1 for x in results if x.status == "error")
+        skipped = sum(1 for x in results if x.status == "skipped")
+        passed = sum(1 for x in ok if x.assessment == "pass")
+        judged = passed + sum(1 for x in ok if x.assessment == "fail")
+        parts = []
+        if judged:
+            parts.append(f"pass {passed}/{judged} ({passed / judged:.1%})")
+        nums = [x.value for x in ok if x.data_type == "numeric" and isinstance(x.value, (int, float))]
+        if nums:
+            parts.append(f"avg {sum(nums) / len(nums):.4g} over {len(nums)}")
+        labels: dict[str, int] = {}
+        for x in ok:
+            if x.data_type == "categorical" and x.label:
+                labels[x.label] = labels.get(x.label, 0) + 1
+        if labels:
+            parts.append("labels " + ", ".join(f"{k}={v}" for k, v in sorted(labels.items(), key=lambda kv: -kv[1])[:5]))
+        if not parts:
+            parts.append("no results")
+        parts.append(f"errors {failed}")
+        if skipped:
+            parts.append(f"skipped {skipped}")
+        lines.append(f"  {ename} ({kind}): " + ", ".join(parts))
+    if failed_reports:
+        lines.append(f"  {failed_reports} record(s) could not be reported to the platform")
+    if url:
+        lines.append(f"  {url}")
+    return "\n".join(lines)
+
+
+_warned: set[str] = set()
+_warned_lock = threading.Lock()
+
+
+def _warn_once(key: str, msg: str, *args: Any) -> None:
+    with _warned_lock:
+        if key in _warned:
+            return
+        _warned.add(key)
+    logger.warning(msg, *args)
+
+
+def experiment(name: str, task: Callable, dataset: Dataset, evaluators: Sequence[Any] = (),
+               summary_evaluators: Sequence[Callable] = (), config: Mapping[str, Any] | None = None,
+               description: str = "") -> Experiment:
+    """Define an experiment: task(input_data, config) -> output, local evaluator functions
+    fn(input_data, output_data, expected_output) and RemoteEvaluator("name") for platform evaluators."""
+    return Experiment(name, task, dataset, evaluators, summary_evaluators, config, description)
+
+
+__all__ = ["Experiment", "ExperimentResults", "Row", "experiment", "format_summary"]

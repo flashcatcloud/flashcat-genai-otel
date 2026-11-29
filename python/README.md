@@ -4,7 +4,7 @@ uv workspace.
 
 | Directory | Contents |
 |---|---|
-| `packages/flashcat-genai-otel` | Thin distribution with `init`, handling for three provider scenarios, export and counters, the content capture switch, masking and truncation, diagnostics, instrumentation catalog loading and conflict detection, and the semantic API |
+| `packages/flashcat-genai-otel` | Thin distribution with `init`, handling for three provider scenarios, export and counters, the content capture switch, masking and truncation, diagnostics, instrumentation catalog loading and conflict detection, the semantic API, and the experiment runner (`flashcat.genai.experiments`, never imported by the main package) |
 | `instrumentation/flashcat-instrumentation-dashscope` | Instrumentation for the native DashScope SDK (ported from LoongSuite to the community util-genai package) |
 | `instrumentation/flashcat-instrumentation-mcp` | Tool call instrumentation for the MCP Python SDK 1.x (client and server, following the OTel MCP semantic conventions). Version 2.x has built-in instrumentation and needs no separate installation |
 | `tools/mock-traffic` | Demo traffic generator |
@@ -19,3 +19,70 @@ endpoint with `/v1/traces` replaced by `/v1/logs`. See the "Scores" section of
 ```bash
 uv sync && uv run pytest
 ```
+
+## Experiments
+
+Since 0.5.0, `flashcat.genai.experiments` runs your application over a dataset kept on the Flashcat platform, on your
+machine or in CI, and reports one result per sample: the platform shows pass rates, every run's full trace, and a
+sample-by-sample comparison of two experiments. The runner is a subpackage that uses only the standard library; the
+main package never imports it, so applications in production are unaffected.
+
+```bash
+export FLASHCAT_ENDPOINT=<ingest endpoint>/v1/traces   # spans, as in production
+export FLASHCAT_API_KEY=<the application's ingest key>
+export FLASHCAT_PLATFORM_URL=<platform address>         # datasets and experiments
+export FLASHCAT_USER_TOKEN=<your personal token>
+export FLASHCAT_ENVIRONMENT=experiment                  # keep experiment traffic apart from prod
+python experiments/retry_fix.py
+```
+
+```python
+from flashcat import genai
+from flashcat.genai import experiments as fx
+
+genai.init()                                                        # the runner calls init() itself if you do not
+
+ds = fx.pull_dataset("order-regression", version=None, app=None)   # app defaults to the service name; None = latest
+ds = fx.create_dataset("name", records=[{"input": {...}, "expected_output": "...", "metadata": {}}], unit="run", description="")
+ds = fx.create_dataset_from_csv("name", "cases.csv", input_columns=["question"], expected_output_columns=["answer"], metadata_columns=[])
+
+def task(input_data, config):                                       # the return value is the output; raising marks the record as failed
+    return my_agent(input_data["question"])
+
+def exact_match(input_data, output_data, expected_output):          # local evaluator: bool / number / str / dict / fx.EvaluationResult
+    return output_data == expected_output
+
+exp = fx.experiment(name="retry-fix", task=task, dataset=ds,
+                    evaluators=[exact_match, fx.RemoteEvaluator("answer_relevance")],
+                    summary_evaluators=[], config={"prompt": "v2"}, description="")
+results = exp.run(jobs=4, runs=1, raise_errors=False, sample_size=None, wait_timeout=120)
+print(exp.url)                                                      # the experiment page
+bad = [r for r in results.rows if r.evaluations["exact_match"].assessment == "fail"]
+```
+
+- **`run()` arguments**: `jobs` threads (default 1), `runs` repetitions per sample (1 to 20), `raise_errors` stops at
+  the first task error and finishes the experiment as failed (default: record the error and go on), `sample_size` runs
+  only the first N samples for a trial run. `wait_timeout` is reserved for platform evaluators that look at the whole
+  run, which a later version adds.
+- **Each record is its own trace**, rooted at an experiment span. Every span your application creates inside the task
+  (model calls, tools) is part of it and carries `flashcat.experiment.id` and `flashcat.dataset.item_id`, which keep it
+  out of production views, metrics and online evaluation. The experiment span always records the sample input and the
+  task output (masked like content); spans inside the task follow `FLASHCAT_CAPTURE_CONTENT`, so set it to `span` to see
+  every step. Marks stay in the process: threads your application starts without passing the context, or services the
+  task calls, are not marked, which is why a non-production `FLASHCAT_ENVIRONMENT` is recommended.
+- **Tools really run.** Point tools that write (orders, refunds, messages) at a test environment or replace them.
+- **Evaluators.** Local evaluators run in your process: `True` / `False` is pass / fail, a number is a score, a string
+  is a label, and a dict or `fx.EvaluationResult` can combine `value` or `label` with `assessment` (`pass` / `fail`) and
+  `explanation`; `None` or other types are recorded as errors. Rename one with `@fx.evaluator("name")`.
+  `fx.RemoteEvaluator("name")` runs a platform evaluator of the application's business group on the input and output
+  (and the sample's expected output). Summary evaluators take `(inputs, outputs, expected_outputs, evaluations)` and run
+  once at the end. Evaluators are skipped for records whose task failed.
+- **Results.** `results.rows` has, per record, `item_key`, `run_index`, `trace_id`, `span_id`, `input`, `output`,
+  `expected_output`, `evaluations` (name to `EvaluationResult`), `error` and `duration_ms`; `results.summary` is the
+  platform's summary at finish. A summary with pass rates is printed to stderr. Decide the exit code in CI yourself,
+  for example `sys.exit(1 if bad else 0)`.
+- **Errors.** Platform refusals (unknown or unsupported evaluator, no permission, missing token) raise
+  `fx.ExperimentError` with `code` and `message` before the first record runs. Rate limits and transient platform
+  errors are retried.
+
+See §11 of the contract for the span attributes and the platform API.

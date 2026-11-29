@@ -19,6 +19,11 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 CONV_KEY = otel_context.create_key("flashcat.conversation_id")
 USER_KEY = otel_context.create_key("flashcat.user_id")
 TAGS_KEY = otel_context.create_key("flashcat.tags")
+# Experiment marks (contract §11), set only by the experiment runner (flashcat.genai.experiments).
+EXPERIMENT_KEY = otel_context.create_key("flashcat.experiment_id")
+ITEM_KEY = otel_context.create_key("flashcat.dataset_item_id")
+EXPERIMENT_ATTR = "flashcat.experiment.id"
+ITEM_ATTR = "flashcat.dataset.item_id"
 
 TRUNCATED_ATTR = "flashcat.content_truncated"
 ROOT_ATTR = "flashcat.genai.root"
@@ -120,7 +125,7 @@ class GenAIAncestry:
 
 
 class ContextEnricher(SpanProcessor):
-    """Write the conversation ID, user ID, and tags to every new span in the session (contract §5).
+    """Write the conversation ID, user ID, and tags to every new span in the session (contract §5), and the experiment marks to every new span in an experiment record (§11).
 
     Enrich spans at start even if gen_ai.operation.name is absent, as can happen with model SDK built-in instrumentation.
     Children also inherit session attributes from their in-process parents.
@@ -153,11 +158,15 @@ class ContextEnricher(SpanProcessor):
             conv = otel_context.get_value(CONV_KEY, ctx)
             user = otel_context.get_value(USER_KEY, ctx)
             tags = dict(otel_context.get_value(TAGS_KEY, ctx) or {})
-            # Inherit session attributes from the local parent. Context values take precedence.
+            exp = otel_context.get_value(EXPERIMENT_KEY, ctx)
+            item = otel_context.get_value(ITEM_KEY, ctx)
+            # Inherit session attributes and experiment marks from the local parent. Context values take precedence.
             parent_attrs = getattr(trace_api.get_current_span(ctx), "attributes", None)
             if parent_attrs:
                 conv = conv or parent_attrs.get("gen_ai.conversation.id")
                 user = user or parent_attrs.get("user.id")
+                exp = exp or parent_attrs.get(EXPERIMENT_ATTR)
+                item = item or parent_attrs.get(ITEM_ATTR)
                 for k, v in parent_attrs.items():
                     if k.startswith(TAG_PREFIX):
                         tags.setdefault(k[len(TAG_PREFIX) :], v)
@@ -167,6 +176,10 @@ class ContextEnricher(SpanProcessor):
                 span.set_attribute("user.id", str(user))
             for k, v in tags.items():
                 span.set_attribute(f"{TAG_PREFIX}{k}", str(v))
+            if exp and EXPERIMENT_ATTR not in attrs:
+                span.set_attribute(EXPERIMENT_ATTR, str(exp))
+            if item and ITEM_ATTR not in attrs:
+                span.set_attribute(ITEM_ATTR, str(item))
             # Add GenAI tool-call attributes to built-in MCP 2.x client spans (MCP send tools/call {name}) that only set mcp.method.name.
             if attrs.get("mcp.method.name") == "tools/call" and "gen_ai.operation.name" not in attrs:
                 extra = {"gen_ai.operation.name": "execute_tool"}
@@ -348,13 +361,15 @@ class MaskingWrapper(SpanProcessor):
             extra[ROOT_ATTR] = not self._ancestry.has(sc.span_id if sc is not None else None)
         changed: dict = {}
         truncated = False
+        # Experiment spans always carry the sample input and task output (contract §11), so mask them even with capture off.
+        content = self._content or attrs.get("flashcat.span.kind") == "experiment"
         for k, v in attrs.items():
             if not isinstance(v, str):
                 continue
             nv = v
             if self._cfg.key_masking and _SENSITIVE_KEY.search(k):
                 nv = "[REDACTED]"
-            elif self._content and k in CONTENT_KEYS:
+            elif content and k in CONTENT_KEYS:
                 nv = mask_content(nv, self._rules, self._cfg.scan_limit_bytes)
             nv, cut = _truncate_utf8(nv, self._cfg.truncate_bytes)
             truncated = truncated or cut
