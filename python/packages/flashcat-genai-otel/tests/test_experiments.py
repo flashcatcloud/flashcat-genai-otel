@@ -272,7 +272,7 @@ print("RESULT:" + json.dumps({"rows": rows(res), "url": exp.url, "id": exp.id, "
 
 
 # ---------------------------------------------------------------------------
-# Marks under concurrency (acceptance 6): every span carries only its own record's marks
+# Marks under concurrency: with jobs=4, every span carries only its own record's marks
 # ---------------------------------------------------------------------------
 
 
@@ -350,7 +350,7 @@ print("RESULT:" + json.dumps({"spans": spans, "errors": [r.error for r in res.ro
 
 
 # ---------------------------------------------------------------------------
-# Task errors (acceptance 4) and raise_errors
+# Task errors: the record is marked as failed and the run goes on; raise_errors stops the run
 # ---------------------------------------------------------------------------
 
 
@@ -419,7 +419,7 @@ print("RESULT:" + json.dumps({"raised": raised, "ran": ran, "rows": len(exp.resu
 
 
 # ---------------------------------------------------------------------------
-# No token, platform refusals (acceptance 5)
+# Missing token or platform address, platform refusals, disabled SDK: nothing runs
 # ---------------------------------------------------------------------------
 
 
@@ -444,6 +444,60 @@ def test_missing_env_creates_nothing(platform, no_proxy, monkeypatch, missing):
     with pytest.raises(fx.ExperimentError, match=missing):
         fx.pull_dataset("order-regression", app="order-ops-agent")
     assert platform.requests == [] and called == [] and exp.id is None
+
+
+@pytest.mark.parametrize("switch", ["FLASHCAT_DISABLED", "OTEL_SDK_DISABLED"])
+def test_disabled_sdk_creates_nothing(platform, switch):
+    out, _ = run_py("""
+import json
+from flashcat import genai
+from flashcat.genai import experiments as fx
+ds = fx.Dataset(id=3, app="order-ops-agent", name="order-regression", unit="run", version=3,
+                records=[fx.Record(item_key="it_000000000001", input={"question": "q1"})])
+called = []
+try:
+    fx.experiment(name="x", task=lambda i, c: called.append(i), dataset=ds).run()
+    got = None
+except fx.ExperimentError as e:
+    got = str(e)
+print("RESULT:" + json.dumps({"got": got, "called": called}))
+""", env_for(platform, FLASHCAT_SERVICE_NAME="order-ops-agent", **{switch: "true"}))
+    assert out["got"] and "disabled" in out["got"] and out["called"] == []
+    assert platform.requests == []
+
+
+def test_no_op_tracer_fails_the_experiment_instead_of_reporting_zero_ids(platform, collector):
+    out, _ = run_py(HEAD + """
+from opentelemetry import trace
+_runner.trace_api.get_tracer = lambda *a, **k: trace.NoOpTracer()
+ds = fx.pull_dataset("order-regression")
+called = []
+try:
+    fx.experiment(name="x", task=lambda i, c: called.append(i), dataset=ds).run()
+    got = None
+except fx.ExperimentError as e:
+    got = str(e)
+print("RESULT:" + json.dumps({"got": got, "called": called}))
+""", env_for(platform, collector))
+    assert "tracing is not active" in out["got"] and out["called"] == []
+    assert platform.paths() == ["dataset/pull", "experiment/create", "experiment/finish"]
+    assert platform.bodies("experiment/finish")[0]["status"] == "failed"
+
+
+def test_check_tracing_needs_an_sdk_provider(monkeypatch):
+    from types import SimpleNamespace
+    from opentelemetry import trace as trace_api
+    from opentelemetry.sdk.trace import TracerProvider
+    from flashcat.genai.experiments import ExperimentError
+    from flashcat.genai.experiments._runner import _check_tracing
+
+    monkeypatch.setattr(trace_api, "get_tracer_provider", lambda: trace_api.ProxyTracerProvider())
+    with pytest.raises(ExperimentError, match="tracing is not active"):
+        _check_tracing(SimpleNamespace(disabled=False))
+    monkeypatch.setattr(trace_api, "get_tracer_provider", lambda: TracerProvider())
+    _check_tracing(SimpleNamespace(disabled=False))
+    with pytest.raises(ExperimentError, match="disabled"):
+        _check_tracing(SimpleNamespace(disabled=True))
 
 
 def test_create_refused_before_the_first_record(platform, collector):
@@ -740,6 +794,75 @@ def test_client_retries_network_errors(no_proxy, monkeypatch):
     with pytest.raises(ExperimentError) as ei:
         c.call("dataset/pull", {})
     assert ei.value.code == "network_error" and sleeps == [2.0, 8.0, 30.0] and TOKEN not in str(ei.value)
+
+
+def test_create_dataset_already_exists_pulls_it(platform, no_proxy, monkeypatch):
+    from flashcat.genai import experiments as fx
+
+    monkeypatch.setenv("FLASHCAT_PLATFORM_URL", platform.url)
+    monkeypatch.setenv("FLASHCAT_USER_TOKEN", TOKEN)
+    platform.queue("dataset/create", error={"code": "already_exists", "message": "dataset order-regression exists"})
+    ds = fx.create_dataset("order-regression", [{"input": {"question": "q1"}}], app="order-ops-agent")
+    assert platform.paths() == ["dataset/create", "dataset/pull"]
+    assert platform.bodies("dataset/pull")[0]["version"] == 0  # The latest version.
+    assert (ds.id, ds.version, len(ds)) == (3, 3, 3)
+
+    platform.queue("dataset/create", error={"code": "forbidden", "message": "no write permission"})
+    with pytest.raises(fx.ExperimentError, match="forbidden"):
+        fx.create_dataset("other", [{"input": "x"}], app="order-ops-agent")
+
+
+def test_record_batches_split_on_batch_too_large(platform, no_proxy, monkeypatch):
+    from flashcat.genai.experiments import _runner
+    from flashcat.genai.experiments._client import Client
+    from flashcat.genai.experiments._evaluators import to_result
+
+    monkeypatch.setattr(_runner, "REPORT_INTERVAL_S", 1e9)
+    client = Client(platform.url, TOKEN, sleep=lambda s: None)
+
+    def row(i):
+        return _runner.Row(item_key=f"it_{i:012x}", run_index=1, trace_id=f"{i:032x}", span_id=f"{i:016x}", input={},
+                           output="o", expected_output=None, evaluations={"exact_match": to_result(True)})
+
+    rep = _runner._Reporter(client, 12, ["exact_match"])
+    platform.queue("experiment/record/add", error={"code": "batch_too_large", "message": "at most 2", "max": 2})
+    for i in range(1, 6):
+        rep.add(row(i))
+    rep.flush()
+    sizes = [len(b["records"]) for b in platform.bodies("experiment/record/add")]
+    assert sizes == [5, 2, 2, 1] and rep.failed == 0
+    sent = [x["item_key"] for b in platform.bodies("experiment/record/add")[1:] for x in b["records"]]
+    assert sent == [f"it_{i:012x}" for i in range(1, 6)]
+    for i in range(6, 9):  # Later batches keep the smaller size.
+        rep.add(row(i))
+    rep.flush()
+    assert [len(b["records"]) for b in platform.bodies("experiment/record/add")][4:] == [2, 1]
+
+    platform.requests.clear()
+    rep2 = _runner._Reporter(client, 12, [])
+    platform.queue("experiment/record/add", error={"code": "batch_too_large", "message": "too many"})  # No max: halve.
+    for i in range(1, 5):
+        rep2.add(row(i))
+    rep2.flush()
+    assert [len(b["records"]) for b in platform.bodies("experiment/record/add")] == [4, 2, 2]
+
+
+def test_evaluate_waits_longer_than_the_platform_timeout_limit():
+    from flashcat.genai.experiments import _runner, RemoteEvaluator
+
+    calls = []
+
+    class FakeClient:
+        def call(self, path, body, timeout=None):
+            calls.append((path, timeout))
+            return {"score": {"status": "ok", "assessment": "pass"}}
+
+    exp = _runner.Experiment(name="x", task=lambda i, c: i, dataset=_local_dataset(), evaluators=[RemoteEvaluator("rel")])
+    exp.id, exp._client = 12, FakeClient()
+    r = _runner.Row(item_key="it_000000000001", run_index=1, trace_id="1" * 32, span_id="1" * 16, input={}, output="o",
+                    expected_output=None)
+    assert exp._evaluate(r)["rel"].assessment == "pass"
+    assert calls == [("experiment/evaluate", 310.0)]  # The platform's maximum evaluate timeout (300 s) plus 10 s.
 
 
 def test_async_task_and_evaluator_are_awaited():

@@ -81,7 +81,7 @@ bad = [r for r in results.rows if r.evaluations["exact_match"].assessment == "fa
   `expected_output`, `evaluations` (name to `EvaluationResult`), `error` and `duration_ms`; `results.summary` is the
   platform's summary at finish. A summary with pass rates is printed to stderr. Decide the exit code in CI yourself,
   for example `sys.exit(1 if bad else 0)`.
-- **Errors.** Platform refusals (unknown or unsupported evaluator, no permission, missing token) raise
+- **Errors.** Platform refusals (unknown or unsupported evaluator, no permission, missing token) and a disabled SDK raise
   `fx.ExperimentError` with `code` and `message` before the first record runs. Rate limits and transient platform
   errors are retried.
 

@@ -107,12 +107,41 @@ def _content_attrs(value: Any, output: bool) -> dict:
     return attrs
 
 
+_NO_TRACING = ("tracing is not active, so experiment records would have no trace IDs: call genai.init() with the SDK "
+               "enabled (unset FLASHCAT_DISABLED / OTEL_SDK_DISABLED)")
+
+
+def _check_tracing(settings: Any) -> None:
+    """Raise before the experiment is created when spans cannot get real trace IDs.
+
+    With the SDK disabled, or no SDK tracer provider at all, every span is a no-op with all-zero IDs; the platform
+    keys records and scores by trace ID, so all records would overwrite each other. A missing ingest endpoint is fine:
+    IDs are still real, only the export is off.
+    """
+    if getattr(settings, "disabled", False):
+        raise ExperimentError("the SDK is disabled (FLASHCAT_DISABLED / OTEL_SDK_DISABLED): experiments need tracing "
+                              "to give every record its own trace")
+    provider = trace_api.get_tracer_provider()
+    if isinstance(provider, (trace_api.NoOpTracerProvider, trace_api.ProxyTracerProvider)):
+        raise ExperimentError(_NO_TRACING)
+
+
 def _code_ref() -> str:
     try:
         p = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=5)
     except Exception:  # noqa: BLE001  No git, or not a repository.
         return ""
     return p.stdout.strip()[:128] if p.returncode == 0 else ""
+
+
+def _smaller_batch(e: ExperimentError, size: int) -> int:
+    """For batch_too_large, the batch size to retry with: the platform's max when it gives one, else half. 0 = give up."""
+    if e.code != "batch_too_large" or size <= 1:
+        return 0
+    m = e.details.get("max")
+    if isinstance(m, int) and not isinstance(m, bool) and 1 <= m < size:
+        return m
+    return max(1, size // 2)
 
 
 class _Reporter:
@@ -122,6 +151,7 @@ class _Reporter:
         self._client, self._id, self._local = client, experiment_id, list(local_names)
         self._pending: list[dict] = []
         self._last = time.monotonic()
+        self._batch = RECORD_BATCH  # Lowered when the platform answers batch_too_large with its record_batch_max.
         self.failed = 0
         self._warned: set[str] = set()
 
@@ -131,16 +161,21 @@ class _Reporter:
             "status": "error" if row.error else "ok", "error": row.error, "duration_ms": row.duration_ms,
             "evaluations": [] if row.error else [row.evaluations[n].to_record(n) for n in self._local if n in row.evaluations],
         })
-        if len(self._pending) >= RECORD_BATCH or time.monotonic() - self._last >= REPORT_INTERVAL_S:
+        if len(self._pending) >= self._batch or time.monotonic() - self._last >= REPORT_INTERVAL_S:
             self.flush()
 
     def flush(self) -> None:
         while self._pending:
-            chunk = self._pending[:RECORD_BATCH]
-            del self._pending[:RECORD_BATCH]
+            chunk = self._pending[:self._batch]
+            del self._pending[:self._batch]
             try:
                 dat = self._client.call("experiment/record/add", {"experiment_id": self._id, "records": chunk}) or {}
             except ExperimentError as e:
+                smaller = _smaller_batch(e, len(chunk))
+                if smaller:
+                    self._batch = smaller
+                    self._pending[:0] = chunk  # Send the same records again in smaller batches.
+                    continue
                 self.failed += len(chunk)
                 self._warn(f"call:{e.code}", "flashcat experiments: %d record(s) not reported: %s", len(chunk), e)
                 continue
@@ -238,6 +273,7 @@ class Experiment:
             init()
         diag = diagnostics()
         settings = _state.get("settings")
+        _check_tracing(settings)
         env = getattr(settings, "environment", None) or "prod"
         records = list(self.dataset.records[:sample_size] if sample_size else self.dataset.records)
         if not records:
@@ -352,6 +388,8 @@ class Experiment:
             with tracer.start_as_current_span(f"experiment {self.name}", attributes=attrs, record_exception=False,
                                               set_status_on_exception=False) as span:
                 sc = span.get_span_context()
+                if not sc.is_valid:  # A no-op tracer: the record would have no trace to attach its results to.
+                    raise ExperimentError(_NO_TRACING)
                 started = time.perf_counter()
                 try:
                     out = self.task(rec.input) if self._one_arg_task else self.task(rec.input, self.config)

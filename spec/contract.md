@@ -317,7 +317,7 @@ Spans still go out with `FLASHCAT_ENDPOINT` and `FLASHCAT_API_KEY` (§1). The ru
 
 ### 11.3 Platform API
 
-`POST <FLASHCAT_PLATFORM_URL>/api/n9e-plus/agentobs/<path>` with `Content-Type: application/json` and the token header. Timeout 30 seconds, 70 seconds for `experiment/evaluate`. Responses are `{"dat": ..., "err": ""}`:
+`POST <FLASHCAT_PLATFORM_URL>/api/n9e-plus/agentobs/<path>` with `Content-Type: application/json` and the token header. Timeout 30 seconds; 310 seconds for `experiment/evaluate` (the platform's upper limit for its evaluate timeout, 300 seconds, plus 10, so the platform always answers first and a slow evaluation is not retried). Responses are `{"dat": ..., "err": ""}`:
 
 - A non-empty `err` (authentication, license, permission) and HTTP 4xx fail at once.
 - Business errors are `dat.error = {"code", "message", "hint"}`. `too_many_requests` and `backend_error` are retried after 2, 8 and 30 seconds; network errors and HTTP 5xx are retried the same way; any other code fails at once. Errors surface as `ExperimentError` with `code`, `message` and `hint`.
@@ -325,17 +325,17 @@ Spans still go out with `FLASHCAT_ENDPOINT` and `FLASHCAT_API_KEY` (§1). The ru
 | Path | Request | Response (`dat`) |
 |---|---|---|
 | `dataset/pull` | `{"app", "name", "version": 0, "page": 1, "limit": 500}`; `version` 0 is the latest. Later pages repeat the version the first page returned | `{"dataset": {"id", "app", "name", "unit", "version", "items", "description"}, "items": [sample], "total", "has_more"}`; a sample is `{"item_key", "input", "expected_output", "metadata", ...}` |
-| `dataset/create` | `{"app", "name", "description", "unit": "run", "items": [{"input", "expected_output", "metadata"}]}` | `{"dataset": {...}, "added", "skipped_duplicate", "skipped_too_large"}`; the runner then pulls the returned version to get the item keys |
+| `dataset/create` | `{"app", "name", "description", "unit": "run", "items": [{"input", "expected_output", "metadata"}]}` | `{"dataset": {...}, "added", "skipped_duplicate", "skipped_too_large"}`; the runner then pulls the returned version to get the item keys. On `already_exists` (typically a retried create whose first attempt went through) the runner pulls the latest version of that dataset |
 | `experiment/create` | `{"app", "env", "dataset_id", "dataset_version", "name", "description", "config", "code_ref", "sdk": "python/<version>", "runs", "items", "evaluators": [{"name", "kind": "local" \| "platform"}]}` | `{"experiment": {"id", ...}, "url", "evaluators": [...], "hints": [...]}` |
 | `experiment/evaluate` | `{"experiment_id", "item_key", "run_index", "trace_id", "span_id", "evaluator", "input", "output"}`, once per platform evaluator and record | `{"score": {"name", "evaluator_id", "version", "data_type", "value", "label", "assessment", "explanation", "status", "status_reason", "score_id"}}` |
-| `experiment/record/add` | `{"experiment_id", "records": [{"item_key", "run_index", "trace_id", "span_id", "status": "ok" \| "error", "error", "duration_ms", "evaluations": [{"name", "data_type", "value", "label", "assessment", "explanation", "error"}]}]}`; `evaluations` holds local evaluators only | `{"accepted", "duplicates", "rejected": [{"index", "code", "message"}], "scores_accepted", "scores_rejected"}` |
+| `experiment/record/add` | `{"experiment_id", "records": [{"item_key", "run_index", "trace_id", "span_id", "status": "ok" \| "error", "error", "duration_ms", "evaluations": [{"name", "data_type", "value", "label", "assessment", "explanation", "error"}]}]}`; `evaluations` holds local evaluators only | `{"accepted", "duplicates", "rejected": [{"index", "code", "message"}], "scores_accepted", "scores_rejected"}`. On `batch_too_large` (with the platform's limit in `max`) the runner resends the batch in pieces of `max` records and keeps that size |
 | `experiment/finish` | `{"experiment_id", "status": "finished" \| "failed", "error", "summary_evaluations": [{"name", "value", "label", "assessment", "explanation"}]}` | `{"experiment": {...}, "summary": {...}}` |
 
 `env` is the configured environment (§1), `code_ref` is `git rev-parse --short HEAD` (empty when that fails), and `items` is the number of samples after `sample_size`. `trace_id` and `span_id` are those of the experiment span, as 32 and 16 lowercase hex digits. Recording is idempotent per experiment, `item_key` and `run_index`.
 
 ### 11.4 Run order
 
-1. Check `FLASHCAT_PLATFORM_URL` and `FLASHCAT_USER_TOKEN`; call `init()` if needed.
+1. Check `FLASHCAT_PLATFORM_URL` and `FLASHCAT_USER_TOKEN`; call `init()` if needed. With the SDK disabled (`FLASHCAT_DISABLED` / `OTEL_SDK_DISABLED`) or no SDK tracer provider, spans would have all-zero IDs and the platform could not tell records apart, so the runner raises without creating the experiment. A missing ingest endpoint only turns export off and is allowed.
 2. `experiment/create`. A refusal (unknown or unsupported evaluator, no permission) raises before the first record runs.
 3. Log the returned hints, and a warning when content capture is off (spans inside the task then have no content) or the environment is `prod`.
 4. Run each sample `runs` times with `jobs` threads, each record in its own experiment span (§11.1). `duration_ms` is the task's wall time. A task error is recorded as `status = error`, `error = "<type>: <message>"` (at most 1024 characters) and the run continues; with `raise_errors=True` the run stops, the experiment is finished as `failed` and the error is raised.

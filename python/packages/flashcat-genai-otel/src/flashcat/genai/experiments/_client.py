@@ -20,8 +20,9 @@ from ..version import __version__
 
 API_PREFIX = "/api/n9e-plus/agentobs/"
 DEFAULT_TIMEOUT_S = 30.0
-# The platform answers evaluate within evaluate_timeout_seconds (default 60); the runner waits 10 seconds longer.
-EVALUATE_TIMEOUT_S = 70.0
+# The platform answers evaluate within its evaluate_timeout_seconds setting (10 to 300 seconds). The runner waits for
+# the upper limit plus 10 seconds, so the platform always times out first and a slow evaluation is never retried.
+EVALUATE_TIMEOUT_S = 310.0
 # Waits before the first, second and third retry.
 BACKOFF_S: tuple[float, ...] = (2.0, 8.0, 30.0)
 RETRY_CODES = ("too_many_requests", "backend_error")
@@ -33,12 +34,14 @@ ENV_USER_TOKEN_HEADER = "FLASHCAT_USER_TOKEN_HEADER"
 
 
 class ExperimentError(Exception):
-    """A runner or platform error. code and hint are set for platform business errors (dat.error)."""
+    """A runner or platform error. code and hint are set for platform business errors (dat.error); details holds the
+    whole error object, including fields specific to a code (such as max for batch_too_large)."""
 
-    def __init__(self, message: str, code: str = "", hint: str = "") -> None:
+    def __init__(self, message: str, code: str = "", hint: str = "", details: dict | None = None) -> None:
         self.code = code
         self.message = message
         self.hint = hint
+        self.details = dict(details or {})
         text = f"{code}: {message}" if code else message
         if hint:
             text += f" (hint: {hint})"
@@ -127,7 +130,8 @@ class Client:
         dat = payload.get("dat")
         error = dat.get("error") if isinstance(dat, dict) else None
         if isinstance(error, dict) and error.get("code"):
-            err = ExperimentError(str(error.get("message") or ""), code=str(error["code"]), hint=str(error.get("hint") or ""))
+            err = ExperimentError(str(error.get("message") or ""), code=str(error["code"]), hint=str(error.get("hint") or ""),
+                                  details=error)
             if err.code in RETRY_CODES:
                 raise _Retryable(err)
             raise err

@@ -113,8 +113,15 @@ def create_dataset(name: str, records: Iterable[Mapping[str, Any] | Record], uni
         raise ValueError("create_dataset needs at least one record")
     client = Client.from_env()
     app = _resolve_app(app)
-    dat = client.call("dataset/create", {"app": app, "name": name.strip(), "description": description or "",
-                                         "unit": unit, "items": items}) or {}
+    try:
+        dat = client.call("dataset/create", {"app": app, "name": name.strip(), "description": description or "",
+                                             "unit": unit, "items": items}) or {}
+    except ExperimentError as e:
+        if e.code != "already_exists":
+            raise
+        # Usually a retried create whose first attempt went through (the response timed out): use the dataset as it is.
+        logger.warning("flashcat experiments: dataset %r already exists in %r; using its latest version", name.strip(), app)
+        return _pull(client, app, name.strip(), 0)
     meta = dat.get("dataset") or {}
     skipped = {k: int(dat.get(k) or 0) for k in ("skipped_duplicate", "skipped_too_large")}
     if any(skipped.values()):
