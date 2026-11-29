@@ -13,6 +13,10 @@ Optional fake gateway (MOCK_LAB_GATEWAY_RATE, default 0): in a drawn run the fak
 gateway that reports its own chat span, parented on the traceparent header of each chat or generation request, under
 the application MOCK_LAB_GATEWAY_APP. It uses its own TracerProvider, never the global one.
 
+Scores (MOCK_LAB_SCORE_RATE, default 1): after a run ends, cs-agent-lab may send user feedback with genai.score() and
+the saved trace ID, and order-ops-agent-lab may post a delayed ticket outcome to the ingest endpoint's /v1/scores, so
+both external score entries get data. The demo profiles never send scores.
+
 flashcat, opentelemetry, openai and dashscope are imported inside functions, so drawing plans (--lab-plan) and the
 unit tests work without initializing the SDK.
 """
@@ -95,6 +99,15 @@ PLAN_KEYS = {
     "rag": ("scenario", "gap_topic", "answer_kind", "kb_topic", "model"),
 }
 
+# Scores after a run (step 4). cs-agent-lab: user feedback through the SDK, by tone (share, value). order-ops-agent-lab:
+# a ticket outcome from the ticket system through POST /v1/scores, for 30% of runs, 5 to 20 seconds after the run;
+# false for the scenarios listed. MOCK_LAB_SCORE_RATE scales both shares.
+FEEDBACK_SCORES = {"frustrated": (0.8, False), "angry": (0.8, False), "satisfied": (0.5, True)}
+OUTCOME_SHARE = 0.30
+OUTCOME_DELAY_S = (5.0, 20.0)
+OUTCOME_FALSE = ("loop_max_steps", "retry_error")
+OUTCOME_AUTHOR = "ticket-system"
+
 TRUNCATION_MAX_TOKENS = 256
 _SERIALIZE_LIMIT = 32 * 1024  # same as the SDK
 _SERIALIZE_MARK = "…[truncated]"
@@ -120,6 +133,7 @@ class LabConfig:
     env_name: str
     gateway_rate: float = 0.0
     gateway_app: str = "llm-gateway-lab"
+    score_rate: float = 1.0
 
 
 def _parse_rate(name: str, raw: str) -> float:
@@ -142,6 +156,19 @@ def _parse_int(env, key: str, default: int, minimum: int) -> int:
         raise ConfigError(f"{key} must be an integer, got {raw!r}") from None
     if v < minimum:
         raise ConfigError(f"{key} must be at least {minimum}, got {v}")
+    return v
+
+
+def _parse_share(env, key: str, default: float) -> float:
+    raw = (env.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        v = float(raw)
+    except ValueError:
+        raise ConfigError(f"{key} must be a number, got {raw!r}") from None
+    if not 0.0 <= v <= 1.0:  # also rejects NaN
+        raise ConfigError(f"{key} must be between 0 and 1, got {raw!r}")
     return v
 
 
@@ -179,15 +206,8 @@ def load_config(profile: str, env=None, script_dir: str | os.PathLike | None = N
         raise ConfigError(f"MOCK_LAB_LATENCY_SCALE must be a number, got {scale_raw!r}") from None
     if not scale >= 0:
         raise ConfigError(f"MOCK_LAB_LATENCY_SCALE must not be negative, got {scale_raw!r}")
-    gateway_raw = (env.get("MOCK_LAB_GATEWAY_RATE") or "").strip()
-    gateway_rate = 0.0
-    if gateway_raw:
-        try:
-            gateway_rate = float(gateway_raw)
-        except ValueError:
-            raise ConfigError(f"MOCK_LAB_GATEWAY_RATE must be a number, got {gateway_raw!r}") from None
-        if not 0.0 <= gateway_rate <= 1.0:  # also rejects NaN
-            raise ConfigError(f"MOCK_LAB_GATEWAY_RATE must be between 0 and 1, got {gateway_raw!r}")
+    gateway_rate = _parse_share(env, "MOCK_LAB_GATEWAY_RATE", 0.0)
+    score_rate = _parse_share(env, "MOCK_LAB_SCORE_RATE", 1.0)
     base = Path(script_dir) if script_dir else Path(__file__).resolve().parent
     return LabConfig(
         profile=profile,
@@ -203,6 +223,7 @@ def load_config(profile: str, env=None, script_dir: str | os.PathLike | None = N
         env_name=env.get("MOCK_ENV", "prod"),
         gateway_rate=gateway_rate,
         gateway_app=(env.get("MOCK_LAB_GATEWAY_APP") or "").strip() or "llm-gateway-lab",
+        score_rate=score_rate,
     )
 
 
@@ -305,6 +326,32 @@ def draw(profile: str, cfg: LabConfig, rng: random.Random, force: dict | None = 
     return d
 
 
+def draw_scores(profile: str, d: dict, cfg: LabConfig, rng: random.Random) -> list[dict]:
+    """Draw the scores sent after one run. Pure, like draw().
+
+    Every run of a profile takes the same number of draws from `rng` (kefu one, order two), whatever the tone, the
+    scenario or MOCK_LAB_SCORE_RATE, so changing the rate does not shift the designs of later runs.
+    """
+    if profile == "kefu":
+        r = rng.random()
+        share, value = FEEDBACK_SCORES.get(d["tone"], (0.0, None))
+        if r < share * cfg.score_rate:
+            return [{"name": "user_feedback", "value": value, "source": "feedback", "entry": "otlp", "delay_s": 0}]
+    elif profile == "order":
+        r = rng.random()
+        delay = round(rng.uniform(*OUTCOME_DELAY_S), 1)
+        if r < OUTCOME_SHARE * cfg.score_rate:
+            return [{"name": "ticket_resolved", "value": d["scenario"] not in OUTCOME_FALSE, "source": "outcome",
+                     "entry": "http", "delay_s": delay, "author": OUTCOME_AUTHOR}]
+    return []
+
+
+def score_label(score: dict) -> dict:
+    """The label's view of a score: {name, label, source, entry, delay_s}."""
+    return {"name": score["name"], "label": _plain(score["value"]), "source": score["source"], "entry": score["entry"],
+            "delay_s": score["delay_s"]}
+
+
 def _plain(v: Any) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
@@ -313,11 +360,19 @@ def _plain(v: Any) -> str:
 
 def plan_counts(profile: str, cfg: LabConfig, rng: random.Random, n: int, force: dict | None = None) -> dict:
     counts = {k: Counter() for k in PLAN_KEYS[profile]}
+    if profile in ("kefu", "order"):
+        counts["scores"] = Counter()
     for _ in range(n):
         d = draw(profile, cfg, rng, force)
         for k, c in counts.items():
-            if d.get(k) is not None:
+            if k != "scores" and d.get(k) is not None:
                 c[_plain(d[k])] += 1
+        if "scores" in counts:
+            drawn = draw_scores(profile, d, cfg, rng)
+            for sc in drawn:
+                counts["scores"][f"{sc['name']}={_plain(sc['value'])}"] += 1
+            if not drawn:
+                counts["scores"]["none"] += 1
     return {"profile": profile, "n": n, "forced": bool(force), **{k: dict(sorted(c.items())) for k, c in counts.items() if c}}
 
 
@@ -411,6 +466,7 @@ class Recorder:
         self.trace_id: str | None = None
         self.root_span_id: str | None = None
         self.gateway_spans = 0
+        self.scores: list[dict] = []  # score_label() of each score this run sent or scheduled
 
     def call_agent(self, fn: Callable, *args, root: bool = False):
         self.agents += 1
@@ -476,6 +532,7 @@ class Recorder:
             "usage_missing": any(u is None for u in usages),
             "tool_seq": [t["name"] for t in tools],
             "gateway_spans": self.gateway_spans,  # spans the fake gateway reported; not part of "spans"
+            "scores": list(self.scores),
         }
 
 
@@ -595,6 +652,87 @@ class Gateway:
 
     def close(self) -> None:
         self.provider.shutdown()
+
+
+def _otlp_authorization(env) -> str | None:
+    """The Authorization value of OTEL_EXPORTER_OTLP_TRACES_HEADERS or OTEL_EXPORTER_OTLP_HEADERS, as the SDK reads it."""
+    from urllib.parse import unquote
+
+    raw = (env.get("OTEL_EXPORTER_OTLP_TRACES_HEADERS") or env.get("OTEL_EXPORTER_OTLP_HEADERS") or "").strip()
+    for part in raw.split(","):
+        k, sep, v = part.partition("=")
+        if sep and k.strip().lower() == "authorization":
+            return unquote(v.strip())
+    return None
+
+
+class ScoreSender:
+    """Post delayed outcomes to the ingest endpoint's /v1/scores, the way a ticket system would.
+
+    The URL is the SDK's traces endpoint with /v1/traces replaced by /v1/scores, with the same key (Basic auth); see
+    gateway_export_settings. Each score waits on its own background thread. close() waits for all of them: with
+    sync=True (--once) each waits out its delay; otherwise the waits end at once and the scores are posted right away,
+    so a stop does not lose them or hold the process for up to 20 seconds.
+    """
+
+    def __init__(self, env=None, latency_scale: float = 1.0, sync: bool = False, timeout_s: float = 5.0) -> None:
+        env = os.environ if env is None else env
+        endpoint, key = gateway_export_settings(env)
+        self.url = endpoint[: -len("/v1/traces")] + "/v1/scores" if endpoint and endpoint.endswith("/v1/traces") else None
+        self.authorization = ("Basic " + base64.b64encode(key.encode()).decode()) if key else _otlp_authorization(env)
+        self.latency_scale = latency_scale
+        self.sync = sync
+        self.timeout_s = timeout_s
+        self._wake = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._lock = threading.Lock()
+
+    def available(self) -> bool:
+        return self.url is not None
+
+    def send_later(self, score: dict, delay_s: float) -> None:
+        t = threading.Thread(target=self._run, args=(score, delay_s * self.latency_scale), name="lab-score", daemon=True)
+        with self._lock:
+            self._threads = [x for x in self._threads if x.is_alive()]
+            self._threads.append(t)
+        t.start()
+
+    def _run(self, score: dict, wait_s: float) -> None:
+        if wait_s > 0:
+            self._wake.wait(wait_s)
+        self.post(score)
+
+    def post(self, score: dict) -> bool:
+        import requests
+
+        headers = {"Content-Type": "application/json"}
+        if self.authorization:
+            headers["Authorization"] = self.authorization
+        try:
+            resp = requests.post(self.url, json={"scores": [score]}, headers=headers, timeout=self.timeout_s)
+        except Exception as e:  # noqa: BLE001
+            log.warning("lab scores: POST %s failed: %s: %s", self.url, type(e).__name__, e)
+            return False
+        if resp.status_code != 200:
+            log.warning("lab scores: POST %s returned HTTP %d: %s", self.url, resp.status_code, resp.text[:300])
+            return False
+        try:
+            rejected = (resp.json() or {}).get("rejected") or []
+        except ValueError:
+            rejected = []
+        if rejected:
+            log.warning("lab scores: %s rejected: %s", score.get("name"), json.dumps(rejected, ensure_ascii=False)[:300])
+            return False
+        return True
+
+    def close(self, budget_s: float = 10.0) -> None:
+        with self._lock:
+            threads = list(self._threads)
+        if not self.sync:
+            self._wake.set()
+        deadline = time.monotonic() + budget_s
+        for t in threads:
+            t.join(None if self.sync else max(0.0, deadline - time.monotonic()))
 
 
 def make_handler(base_cls: type, slot: ReplySlot, tokens_for: Callable[[str], int], latency: Callable[[float], None],
@@ -1160,7 +1298,9 @@ class Lab:
         # Gateway draws use their own generator, so turning the gateway on or off never shifts the design draws.
         self.gateway_rng = random.Random(None if seed is None else f"{seed}/gateway")
         self.gateway: Gateway | None = None
+        self.score_sender: ScoreSender | None = None
         self.slot = ReplySlot()
+        self._score_warned: set[str] = set()
 
     def plan(self, n: int) -> str:
         return json.dumps(plan_counts(self.profile, self.cfg, self.rng, n, self.force), ensure_ascii=False, sort_keys=False)
@@ -1182,7 +1322,12 @@ class Lab:
         return rate >= 1 or self.gateway_rng.random() < rate
 
     def close(self) -> None:
-        """Flush the gateway's spans before the process exits."""
+        """Send the pending delayed scores and flush the gateway's spans before the process exits."""
+        if self.score_sender is not None:
+            try:
+                self.score_sender.close()
+            except Exception:  # noqa: BLE001
+                log.exception("lab scores: close failed")
         if self.gateway is not None:
             try:
                 self.gateway.close()
@@ -1197,6 +1342,11 @@ class Lab:
         pool = sessions(flow.prefix, flow.pool_size)
         writer = LabelWriter(self.cfg.label_dir, self.app, self.cfg.keep_days, clock)
         counter = itertools.count(1)
+        if self.profile == "order" and self.cfg.score_rate > 0:
+            self.score_sender = ScoreSender(latency_scale=self.cfg.latency_scale, sync=echo)
+            if not self.score_sender.available():
+                log.warning("lab scores: the endpoint does not end with /v1/traces (FLASHCAT_ENDPOINT or "
+                            "OTEL_EXPORTER_OTLP_*), ticket_resolved scores are not sent")
 
         def run_once(_fault_rate: float) -> None:
             self.slot.clear()
@@ -1212,9 +1362,47 @@ class Lab:
                 with genai.session(conversation_id=session["id"], user_id=session["user"], tags=flow.session_tags()):
                     rec.call_agent(flow.root, run.question, root=True)
             finally:
+                # After the run, outside its spans; also when it raised (loop_max_steps).
+                later = self._send_scores(genai, run)
                 self._finish(writer, run, started, seq, echo)
+                for score, delay in later:
+                    self.score_sender.send_later(score, delay)
 
         return run_once
+
+    def _warn_score(self, key: str, message: str, *args) -> None:
+        if key not in self._score_warned:
+            self._score_warned.add(key)
+            log.warning(message, *args)
+
+    def _send_scores(self, genai, run: RunState) -> list[tuple[dict, float]]:
+        """Draw this run's scores, send the SDK ones now and return the /v1/scores ones to post later.
+
+        Only scores that were handed to the SDK or scheduled go into the label's expect.scores.
+        """
+        later: list[tuple[dict, float]] = []
+        try:
+            drawn = draw_scores(self.profile, run.design, self.cfg, self.rng)
+            rec = run.rec
+            for sc in drawn:
+                if not rec.trace_id:
+                    continue
+                if sc["entry"] == "otlp":
+                    # A thumbs-down arriving after the answer: the saved trace ID, no active span.
+                    if genai.score(sc["name"], value=sc["value"], source=sc["source"], trace_id=rec.trace_id,
+                                   session_id=run.session["id"]):
+                        rec.scores.append(score_label(sc))
+                    else:
+                        self._warn_score("sdk", "lab scores: genai.score() returned False, see diagnostics()['scores']")
+                elif self.score_sender is not None and self.score_sender.available():
+                    body = {"trace_id": rec.trace_id, "session_id": run.session["id"], "app": self.app,
+                            "env": self.cfg.env_name, "name": sc["name"], "value": sc["value"], "source": sc["source"],
+                            "author": sc["author"]}
+                    later.append((body, sc["delay_s"]))
+                    rec.scores.append(score_label(sc))
+        except Exception:  # noqa: BLE001  Scores never break a run.
+            log.exception("lab scores: cannot send the scores of this run")
+        return later
 
     def _finish(self, writer: LabelWriter, run: RunState, started: dt.datetime, seq: int, echo: bool) -> None:
         try:
@@ -1229,7 +1417,7 @@ class Lab:
     def label(self, run: RunState, started: dt.datetime, seq: int) -> dict:
         d, rec = run.design, run.rec
         return {
-            "v": 1, "ts": started.isoformat(timespec="milliseconds"), "app": self.app, "env": self.cfg.env_name,
+            "v": 2, "ts": started.isoformat(timespec="milliseconds"), "app": self.app, "env": self.cfg.env_name,
             "profile": self.profile, "trace_id": rec.trace_id, "root_span_id": rec.root_span_id,
             "session_id": run.session["id"], "user_id": run.session["user"], "seq": seq, "forced": d["forced"],
             "scenario": d["scenario"], "control": d["control"], "intent": d["intent"], "tone": d["tone"], "paste": d["paste"],

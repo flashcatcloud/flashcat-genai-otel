@@ -52,7 +52,8 @@ LABEL_FIELDS = ["v", "ts", "app", "env", "profile", "trace_id", "root_span_id", 
                 "gateway"]
 EXPECT_FIELDS = ["spans", "llm_calls", "tool_calls", "tool_errors", "error_spans", "repeat_tool_calls", "repeat_tool",
                  "retry_after_error", "truncated_calls", "max_steps_exit", "root_status", "root_error_type",
-                 "first_input_tokens", "max_input_tokens", "max_tool_output_chars", "usage_missing", "tool_seq", "gateway_spans"]
+                 "first_input_tokens", "max_input_tokens", "max_tool_output_chars", "usage_missing", "tool_seq", "gateway_spans",
+                 "scores"]
 GATEWAY_APP = "llm-gateway-lab"
 LEAK_WORDS = (
     [s for rates in mock_lab.SCENARIOS.values() for s in rates] + ["normal", "mock_topic"]
@@ -104,6 +105,11 @@ def root_of(spans):
 def short_type(span):
     t = span["attrs"].get("error.type")
     return t.rsplit(".", 1)[-1] if t else None
+
+
+def without_scores(expect: dict) -> dict:
+    """expect without `scores`: scores are not spans, test_lab_scores.py checks them against what the receiver got."""
+    return {k: v for k, v in expect.items() if k != "scores"}
 
 
 def recount(spans) -> dict:
@@ -166,7 +172,7 @@ def test_run_reports_and_labels(runs, name):
     assert len(run["files"]) == 1 and run["files"][0].name.startswith(APPS[run["profile"]] + "-")
     label = label_of(run)
     assert list(label) == LABEL_FIELDS and list(label["expect"]) == EXPECT_FIELDS
-    assert label["v"] == 1 and label["app"] == APPS[run["profile"]] and label["profile"] == run["profile"] and label["forced"] is True
+    assert label["v"] == 2 and label["app"] == APPS[run["profile"]] and label["profile"] == run["profile"] and label["forced"] is True
     assert label["gateway"] is False and label["expect"]["gateway_spans"] == 0  # MOCK_LAB_GATEWAY_RATE is not set
     assert label["seq"] == 1 and label["env"] == "prod"
     assert label["control"] == label["scenario"].startswith("ctl_")
@@ -185,7 +191,7 @@ def test_run_reports_and_labels(runs, name):
 @pytest.mark.parametrize("name", [c[0] for c in CASES])
 def test_expect_matches_spans(runs, name):
     run = runs[name]
-    assert recount(run["spans"]) == label_of(run)["expect"]
+    assert recount(run["spans"]) == without_scores(label_of(run)["expect"])
 
 
 @pytest.mark.parametrize("name", [c[0] for c in CASES])

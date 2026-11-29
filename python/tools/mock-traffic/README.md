@@ -71,12 +71,24 @@ Scenarios are exclusive within a profile; the rest are `normal`. `kefu` runs als
 | `MOCK_LAB_ALLOW_DEFAULT_APP` | `1` allows lab mode under a demo application name. Unit tests only | `0` |
 | `MOCK_LAB_GATEWAY_RATE` | Share of runs (0 to 1) whose model requests also go through the fake gateway (below). A value outside 0..1 stops the process at startup | `0` |
 | `MOCK_LAB_GATEWAY_APP` | Application name (`service.name`) of the fake gateway's spans | `llm-gateway-lab` |
+| `MOCK_LAB_SCORE_RATE` | Multiplier (0 to 1) for the shares of runs that send a score (below); `0` turns scores off. A value outside 0..1 stops the process at startup | `1` |
 
 Lab mode also defaults `FLASHCAT_CODE_LOCATION` to `false` (an explicit value in the environment wins): the lab flows live in `mock_lab.py`, and `code.*` attributes would show the file and function names of the generator. For the same reason, while code location is off, exception events of lab runs keep `exception.type` and `exception.message` but carry a one-line `exception.stacktrace` (`<type>: <message>`, from `traceback.format_exception_only`) instead of the stack. The demo profiles, and lab runs with `FLASHCAT_CODE_LOCATION=true`, keep full stack traces.
 
 ### Fake gateway
 
 With `MOCK_LAB_GATEWAY_RATE` above 0, the drawn runs simulate an application that calls its models through an LLM gateway which reports its own spans. For each chat or generation request of such a run, the fake model server reads the request's `traceparent` header (the SDK adds it inside model spans) and reports one `chat` span as its child under `MOCK_LAB_GATEWAY_APP`, with the same `gen_ai.response.id`, model and usage (input, output and cached tokens) that the caller receives. Requests without a `traceparent` get no gateway span, and embedding requests never get one (the gateway span is a chat span). The gateway uses its own `TracerProvider`, never the global one, and exports to the same endpoint with the same key as the SDK (`FLASHCAT_ENDPOINT`, otherwise `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`; `FLASHCAT_API_KEY`, otherwise the `OTEL_EXPORTER_OTLP_(TRACES_)HEADERS` variables). Its spans are flushed only when the process exits normally (`--once`, SIGTERM, SIGINT): after `kill -9` or a crash the last batch of gateway spans is lost while the labels are already written, so when the last runs before a stop do not match, check this first. The draw uses its own random generator, so with `MOCK_LAB_SEED` the designed runs are the same whatever the gateway rate. With the rate unset or 0 the reported spans are unchanged.
+
+### Scores
+
+After a run ends, two lab applications send an evaluation result for it, so both external score entries of the ingest endpoint get data:
+
+| Application | Score | Entry | Which runs |
+|---|---|---|---|
+| `cs-agent-lab` | `user_feedback` (boolean, `source=feedback`) | `genai.score()` with the trace ID saved during the run, called after the run outside its spans (like a thumbs-down sent later by the front end); an OTLP log event on `/v1/logs` | `frustrated` and `angry` runs: 80%, `false`. `satisfied`: 50%, `true`. Other tones: none |
+| `order-ops-agent-lab` | `ticket_resolved` (boolean, `source=outcome`, `author=ticket-system`) | `POST /v1/scores` with `requests`: the SDK's traces endpoint with `/v1/traces` replaced by `/v1/scores`, the same key (Basic auth), `app` set to the application name | 30% of runs, 5 to 20 seconds after the run ends; `false` for `loop_max_steps` (and `retry_error`), otherwise `true` |
+
+`MOCK_LAB_SCORE_RATE` scales both shares; `kb-qa-agent-lab` and the demo profiles never send scores. The draws use the lab's design random generator with a fixed number of draws per run, so with `MOCK_LAB_SEED` the results are reproducible and the rate does not change the designed runs. Delayed outcomes wait on background threads: the actual wait is the designed delay times `MOCK_LAB_LATENCY_SCALE` (no wait in tests, where the scale is 0). With `--once` the process waits for them before it exits; on SIGTERM or SIGINT the pending ones are posted at once. A run forced with `--lab-force` still draws its score, so `--once --lab-force tone=angry` sends feedback in about 80% of runs and `--lab-force scenario=loop_max_steps` an outcome in about 30%: check `expect.scores` in the `LAB_LABEL` line, or pick a `MOCK_LAB_SEED` that sends one.
 
 Command line options in lab mode:
 
@@ -95,7 +107,7 @@ MOCK_LAB=1 ./venv/bin/python mock_traffic.py --profile rag --app kb-qa-agent-lab
 
 One JSON line per run, appended and flushed when the run ends (also when it raises, as `loop_max_steps` does), in `<label dir>/<application>-<YYYYMMDD>.jsonl` using the local date at the start of the run. A new file starts each day; at startup and at each new file the application's files older than `MOCK_LAB_LABEL_KEEP_DAYS` days are deleted. If a label cannot be written, the process logs an error and keeps running.
 
-Each line has `v`, `ts`, `app`, `env`, `profile`, `trace_id` and `root_span_id` (from the root agent span, lowercase hex), `session_id`, `user_id`, `seq`, `forced`, `scenario`, `control` (scenario starts with `ctl_`), `intent`, `tone`, `paste`, `gap`, `gap_topic`, `answer_kind`, `kb_topic`, `model`, `input` (identical to the root span input) and `expect`. `expect` is counted while the run executes, not derived from the scenario name: `spans`, `llm_calls` (chat calls, embeddings excluded), `tool_calls`, `tool_errors`, `error_spans`, `repeat_tool_calls` (per tool name and key-sorted JSON arguments, count minus one, summed), `repeat_tool`, `retry_after_error` (failed tool calls followed by a call to the same tool), `truncated_calls` (finish reason `length`), `max_steps_exit`, `root_status`, `root_error_type`, `first_input_tokens` and `max_input_tokens` (from the usage the fake model returned; null without usage), `max_tool_output_chars` (serialized like the SDK; null when no tool returned), `usage_missing`, `tool_seq` and `gateway_spans` (spans the fake gateway reported for this run; 0 without the gateway). `expect.spans` and `expect.llm_calls` never count gateway spans. The last field of each line, `gateway`, says whether the run was drawn for the fake gateway (`false` when `MOCK_LAB_GATEWAY_RATE` is unset). The format version `v` stays 1: `gateway` and `expect.gateway_spans` are optional fields that older label files do not have.
+Each line has `v`, `ts`, `app`, `env`, `profile`, `trace_id` and `root_span_id` (from the root agent span, lowercase hex), `session_id`, `user_id`, `seq`, `forced`, `scenario`, `control` (scenario starts with `ctl_`), `intent`, `tone`, `paste`, `gap`, `gap_topic`, `answer_kind`, `kb_topic`, `model`, `input` (identical to the root span input) and `expect`. `expect` is counted while the run executes, not derived from the scenario name: `spans`, `llm_calls` (chat calls, embeddings excluded), `tool_calls`, `tool_errors`, `error_spans`, `repeat_tool_calls` (per tool name and key-sorted JSON arguments, count minus one, summed), `repeat_tool`, `retry_after_error` (failed tool calls followed by a call to the same tool), `truncated_calls` (finish reason `length`), `max_steps_exit`, `root_status`, `root_error_type`, `first_input_tokens` and `max_input_tokens` (from the usage the fake model returned; null without usage), `max_tool_output_chars` (serialized like the SDK; null when no tool returned), `usage_missing`, `tool_seq`, `gateway_spans` (spans the fake gateway reported for this run; 0 without the gateway) and `scores`: one `{name, label, source, entry, delay_s}` per score the run sent through the SDK or scheduled for `/v1/scores` (`entry` is `otlp` or `http`, `label` is `true` or `false`, `delay_s` the designed delay in seconds, 0 for feedback), an empty list without scores. `expect.spans` and `expect.llm_calls` never count gateway spans. The last field of each line, `gateway`, says whether the run was drawn for the fake gateway (`false` when `MOCK_LAB_GATEWAY_RATE` is unset). The format version `v` is 2 since `expect.scores` was added; `gateway` and `expect.gateway_spans` are optional fields that older (v1) label files may not have.
 
 `lab_labels.py` reads the files (standard library only):
 
@@ -103,7 +115,10 @@ Each line has `v`, `ts`, `app`, `env`, `profile`, `trace_id` and `root_span_id` 
 python lab_labels.py stats --dir labels --app cs-agent-lab        # per day: runs and share of each value, forced runs excluded
 python lab_labels.py ids --dir labels --where scenario=loop_max_steps   # matching trace IDs, one per line
 python lab_labels.py ids --dir labels --where expect.max_steps_exit=true --exclude-forced
+python lab_labels.py ids --dir labels --where expect.scores.name=user_feedback   # a key through a list matches any element
 ```
+
+`stats` also reports a `scores` dimension: the share of `<name>=<label>` (and `none`) over the runs whose labels have `expect.scores`.
 
 ### Running the lab next to the demo
 

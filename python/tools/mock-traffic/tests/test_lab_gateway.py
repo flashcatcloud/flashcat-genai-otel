@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import mock_lab
 import pytest
 from labkit import Receiver, lab_env, label_lines, run_mock
-from test_lab_scenarios import LEAK_WORDS, _strings, recount
+from test_lab_scenarios import LEAK_WORDS, _strings, recount, without_scores
 
 GATEWAY_APP = "llm-gateway-lab"
 CONTENT_KEYS = ("gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions", "gen_ai.tool.definitions")
@@ -70,7 +70,7 @@ def test_one_gateway_span_per_model_call(runs, name):
     assert lab["gateway"] is True
     assert exp["gateway_spans"] == len(gw) == exp["llm_calls"] > 0
     assert exp["spans"] == len(app), "expect.spans does not include gateway spans"
-    assert {k: v for k, v in recount(app).items() if k != "gateway_spans"} == {k: v for k, v in exp.items() if k != "gateway_spans"}
+    assert {k: v for k, v in recount(app).items() if k != "gateway_spans"} == {k: v for k, v in without_scores(exp).items() if k != "gateway_spans"}
     assert f'"ok": {exp["spans"]},' in run["proc"].stderr  # the SDK's own export count is unchanged
 
     chats = {s["span_id"]: s for s in app if s["attrs"].get("gen_ai.operation.name") == "chat"}

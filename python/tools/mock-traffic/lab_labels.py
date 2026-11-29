@@ -3,10 +3,13 @@
     python lab_labels.py stats [--dir DIR] [--app APP] [--day YYYYMMDD]... [FILE...]
         One JSON line per application and day: number of runs and, for each design dimension, the count and share of
         each value. Runs pinned with --lab-force (forced=true) are excluded and reported as `forced_excluded`.
+        The `scores` dimension counts the scores of each run as `<name>=<label>` (`none` for a run without scores),
+        over the runs whose labels have expect.scores (format v2).
 
     python lab_labels.py ids --where KEY=VALUE [--where ...] [--dir DIR] [--app APP] [--day YYYYMMDD]... [FILE...]
         Print the trace_id of every matching run, one per line. KEY is a label field or expect.<field>; values compare
-        as text, with true/false/null for booleans and empty values. --exclude-forced drops forced runs.
+        as text, with true/false/null for booleans and empty values. A key that goes through a list matches when any
+        element matches, e.g. expect.scores.name=user_feedback. --exclude-forced drops forced runs.
 
 Without FILE arguments the files are `<app>-<YYYYMMDD>.jsonl` under --dir (default: labels/ next to this script).
 """
@@ -66,6 +69,16 @@ def read_rows(files: list[Path]) -> list[dict]:
     return rows
 
 
+def _scores(row: dict) -> list[str] | None:
+    """`<name>=<label>` for each score of a run, ["none"] without scores, None for labels without expect.scores."""
+    expect = row.get("expect")
+    scores = expect.get("scores") if isinstance(expect, dict) else None
+    if not isinstance(scores, list):
+        return None
+    keys = [f"{_text(s.get('name'))}={_text(s.get('label'))}" for s in scores if isinstance(s, dict)]
+    return keys or ["none"]
+
+
 def stats(rows: list[dict]) -> list[dict]:
     groups: dict[tuple, list[dict]] = defaultdict(list)
     for r in rows:
@@ -79,17 +92,33 @@ def stats(rows: list[dict]) -> list[dict]:
             c = Counter(_text(r.get(d)) for r in kept if r.get(d) is not None)
             if c:
                 dims[d] = {v: {"n": k, "share": round(k / n, 4)} for v, k in sorted(c.items())}
+        scored = [keys for keys in map(_scores, kept) if keys is not None]
+        if scored:
+            c = Counter(k for keys in scored for k in keys)
+            dims["scores"] = {v: {"n": k, "share": round(k / len(scored), 4)} for v, k in sorted(c.items())}
         out.append({"app": app, "day": day, "runs": n, "forced_excluded": len(items) - n, "dims": dims})
     return out
 
 
-def _field(row: dict, key: str):
-    v = row
+def _values(row: dict, key: str) -> list:
+    """Every value at `key`. A list on the way fans out over its elements; a list at the end is also one value."""
+    values: list = [row]
     for part in key.split("."):
-        if not isinstance(v, dict):
-            return None
-        v = v.get(part)
-    return v
+        nxt: list = []
+        for v in values:
+            if isinstance(v, dict):
+                nxt.append(v.get(part))
+            elif isinstance(v, list):
+                nxt.extend(x.get(part) for x in v if isinstance(x, dict))
+            else:
+                nxt.append(None)
+        values = nxt
+    out = []
+    for v in values:
+        out.append(v)
+        if isinstance(v, list):
+            out.extend(v)
+    return out or [None]
 
 
 def ids(rows: list[dict], where: list[tuple[str, str]], exclude_forced: bool = False) -> list[str]:
@@ -97,7 +126,7 @@ def ids(rows: list[dict], where: list[tuple[str, str]], exclude_forced: bool = F
     for r in rows:
         if exclude_forced and r.get("forced"):
             continue
-        if all(_text(_field(r, k)) == v for k, v in where):
+        if all(any(_text(x) == v for x in _values(r, k)) for k, v in where):
             out.append(str(r.get("trace_id")))
     return out
 

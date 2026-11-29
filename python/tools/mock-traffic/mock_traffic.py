@@ -25,7 +25,9 @@ not apply in lab mode. Lab-only variables start with MOCK_LAB_ and are read only
 
 In lab mode MOCK_LAB_GATEWAY_RATE (0 to 1, default 0) turns on a fake LLM gateway for that share of runs: it reports a
 chat span per model request under MOCK_LAB_GATEWAY_APP (default llm-gateway-lab), parented on the request's
-traceparent. Lab mode also defaults FLASHCAT_CODE_LOCATION to false.
+traceparent. Lab mode also defaults FLASHCAT_CODE_LOCATION to false. After a run, cs-agent-lab may send user feedback
+with genai.score() and order-ops-agent-lab a delayed ticket outcome to /v1/scores; MOCK_LAB_SCORE_RATE (0 to 1,
+default 1) scales how often.
 """
 
 from __future__ import annotations
