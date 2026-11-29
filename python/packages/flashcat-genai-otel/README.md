@@ -77,6 +77,43 @@ The instrumentation catalog (install with `pip install 'flashcat-genai-otel[<nam
 `llama-index`, `google-genai`, `bedrock` (upstream OTel), `dashscope`, `mcp` (Flashcat. mcp 2.x comes with instrumentation, so this instrumentation is skipped), and
 `crewai` (OpenInference, which emits only Crew / Task / Agent / Tool spans. Model SDK instrumentation records model calls).
 
+## Scores
+
+`genai.score()` records an evaluation result, such as user feedback, a business outcome or the verdict of your own
+evaluation tool, for a run, a span or a session. It sends one OTLP log event (`gen_ai.evaluation.result`) through a
+private logs pipeline; the application's own logging setup is not touched.
+
+```python
+# Inside the request: scores the current run (the whole trace, also when called inside a tool function)
+genai.score("ticket_resolved", value=True, source="outcome")
+
+# Later, for example when the user clicks thumbs-down: keep the trace ID of the run and pass it explicitly
+from opentelemetry import trace
+saved_trace_id = format(trace.get_current_span().get_span_context().trace_id, "032x")   # inside the run
+genai.score("user_feedback", value=False, comment="Off topic", trace_id=saved_trace_id)  # afterwards
+
+# One span, or a whole session
+genai.score("tool_output_ok", label="irrelevant", trace_id=saved_trace_id, span_id=saved_span_id)
+genai.score("csat", value=4, session_id="order-3f9a1c2b7d")
+```
+
+- `value` is a `bool`, `int` or `float`; `label` is a stable key such as `irrelevant`; `comment` is the explanation
+  (masked like content: phone numbers, email addresses, ID and bank card numbers). `source` is `feedback` (default),
+  `outcome` or `external`. Optional: `assessment` (`pass` / `fail`), `author`, `score_id` (writing the same `score_id`
+  again updates the score), `timestamp` (`datetime` or Unix seconds) and `metadata` (a JSON-serializable dict).
+- The subject is the span (`span_id` with `trace_id`), else the run (`trace_id`), else the run of the active span,
+  else the session (`session_id`). Without any of them the call returns `False` and logs one warning.
+- `score()` returns `True` once the event is queued; it never raises. It returns `False` before `init`, with
+  `exporter="none"` or `FLASHCAT_DISABLED`, or without an endpoint or API key. Counters are in
+  `genai.diagnostics()["scores"]` (the field appears after the first call), including records the endpoint rejected
+  (`export.rejected_log_records`).
+- Endpoint: `FLASHCAT_LOGS_ENDPOINT`, else `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, else `FLASHCAT_ENDPOINT` with `/v1/traces`
+  replaced by `/v1/logs`. The API key, gzip, timeouts and the exit deadline are the same as for traces; `genai.flush()`
+  and `genai.shutdown()` include scores.
+- Without the SDK (other languages, a ticket system, a batch job), post JSON to `/v1/scores` on the same ingest
+  endpoint with the same Basic credentials, for example
+  `{"trace_id": "...", "app": "order-ops-agent", "name": "ticket_resolved", "value": true, "source": "outcome"}`.
+
 ## Versions, code location, truncation and model request headers
 
 | Setting | `init` argument | Environment variable | Compatible | Default |

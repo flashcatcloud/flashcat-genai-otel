@@ -291,6 +291,27 @@ def _truncate_utf8(s: str, limit: int) -> tuple[str, bool]:
     return b[:limit].decode("utf-8", errors="ignore"), True
 
 
+def content_rules(cfg: MaskingConfig) -> list:
+    """Build the L2 rules as (name, apply) pairs, apply taking and returning a string. Shared by spans and scores."""
+    rules = []
+    for name, pattern, repl in list(cfg.content_patterns) + list(cfg.extra_patterns):
+        if pattern == _EMAIL_PATTERN:
+            rules.append((name, lambda s, _r=repl: replace_emails(s, _r)))
+            continue
+        compiled = re.compile(pattern)
+        _probe_timeout(compiled)
+        rules.append((name, lambda s, _rx=compiled, _r=repl: _rx.sub(_r, s)))
+    return rules
+
+
+def mask_content(value: str, rules: list, scan_limit: int) -> str:
+    """Apply the L2 rules to the first scan_limit characters of a content value; the rest is left as is."""
+    head, tail = value[:scan_limit], value[scan_limit:]
+    for _, apply in rules:
+        head = apply(head)
+    return head + tail
+
+
 class MaskingWrapper(SpanProcessor):
     """Wrap BatchSpanProcessor and pass it a modified span copy from on_end, following Logfire's MainSpanProcessorWrapper.
 
@@ -302,14 +323,7 @@ class MaskingWrapper(SpanProcessor):
         self._cfg = cfg
         self._content = content_enabled
         self._ancestry = ancestry
-        self._rules = []  # (name, apply) pairs, with apply taking and returning a string.
-        for name, pattern, repl in list(cfg.content_patterns) + list(cfg.extra_patterns):
-            if pattern == _EMAIL_PATTERN:
-                self._rules.append((name, lambda s, _r=repl: replace_emails(s, _r)))
-                continue
-            compiled = re.compile(pattern)
-            _probe_timeout(compiled)
-            self._rules.append((name, lambda s, _rx=compiled, _r=repl: _rx.sub(_r, s)))
+        self._rules = content_rules(cfg)  # (name, apply) pairs, with apply taking and returning a string.
         self.masked = Counter()
         self.truncated = Counter()
 
@@ -341,10 +355,7 @@ class MaskingWrapper(SpanProcessor):
             if self._cfg.key_masking and _SENSITIVE_KEY.search(k):
                 nv = "[REDACTED]"
             elif self._content and k in CONTENT_KEYS:
-                head, tail = nv[: self._cfg.scan_limit_bytes], nv[self._cfg.scan_limit_bytes :]
-                for _, apply in self._rules:
-                    head = apply(head)
-                nv = head + tail
+                nv = mask_content(nv, self._rules, self._cfg.scan_limit_bytes)
             nv, cut = _truncate_utf8(nv, self._cfg.truncate_bytes)
             truncated = truncated or cut
             if nv != v:

@@ -2,6 +2,7 @@
 
     from flashcat import genai
     diagnostics = genai.init(service_name="kefu-agent")
+    genai.score("user_feedback", value=False, trace_id=saved_trace_id)
 
 See spec/contract.md for the cross-language contract.
 """
@@ -20,11 +21,12 @@ from opentelemetry import metrics as _metrics
 from opentelemetry import trace as _trace
 from opentelemetry.util.genai.handler import TelemetryHandler
 
-from . import _config, _loader, _propagation, _providers, _semantics
+from . import _config, _loader, _propagation, _providers, _scores, _semantics
 from ._config import ConfigError, UPSTREAM_CONTENT_ENUM
 from ._export import ExportStats
 from ._lifecycle import run_bounded
 from ._processors import NESTED_INFERENCE_PROBLEM, ContextEnricher, MaskingConfig
+from ._scores import score
 from ._semantics import agent, annotate, embedding, llm, retrieval, session, tool, trace, workflow
 from .version import __version__
 
@@ -42,6 +44,7 @@ __all__ = [
     "annotate",
     "session",
     "trace",
+    "score",
     "MaskingConfig",
     "ConfigError",
     "__version__",
@@ -133,9 +136,10 @@ def init(
 
         stats = ExportStats()
         enricher = ContextEnricher()
-        _state.update(stats=stats, enricher=enricher)
+        masking = masking or MaskingConfig()
+        _state.update(stats=stats, enricher=enricher, masking=masking)  # score() applies the same masking rules.
         try:
-            res = _providers.setup_tracing(s, enricher, masking or MaskingConfig(), stats)
+            res = _providers.setup_tracing(s, enricher, masking, stats)
             _state["providers"] = res
             atexit.register(_atexit, s.shutdown_timeout_s)
             _providers.setup_metrics(s, res, stats)
@@ -254,29 +258,33 @@ def diagnostics() -> dict:
         sem["annotate_dropped"] = _semantics.dropped_snapshot()
     if sem:
         diag["semantics"] = sem
+    scores = _scores.snapshot()  # Present only after score() was called (contract §10).
+    if scores is not None:
+        diag["scores"] = scores
     return diag
 
 
 def flush(timeout_s: float = 5) -> bool:
-    """Flush before a script or serverless function exits."""
+    """Flush before a script or serverless function exits. Traces, metrics and scores share the deadline."""
     deadline = time.monotonic() + max(0, timeout_s)
     res = _state.get("providers")
     if res is None or res.control is None or _state.get("shutdown_started"):
         return False
     token = res.control.begin(deadline)
     actions = []
-    for p in (_trace.get_tracer_provider(), _metrics.get_meter_provider()):
+    for p in (_trace.get_tracer_provider(), _metrics.get_meter_provider(), _scores.provider()):
         fn = getattr(p, "force_flush", None)
         if fn is not None:
             actions.append(lambda ms, fn=fn: fn(timeout_millis=ms))
     ok = run_bounded(actions, deadline, res.control, token)
     if not ok:
         _state["stats"].drop_pending()
+        _scores.drop_pending()
     return ok
 
 
 def shutdown(timeout_s: float | None = None) -> None:
-    """Shut down only SDK-created providers. Draining traces and collecting final metrics share a deadline."""
+    """Shut down only SDK-created providers. Draining traces and scores and collecting final metrics share a deadline."""
     started = time.monotonic()
     res = _state.get("providers")
     if res is None or res.control is None:
@@ -303,8 +311,12 @@ def shutdown(timeout_s: float | None = None) -> None:
             actions.append(lambda ms: res.meter_provider.shutdown(timeout_millis=ms))
         else:
             actions.append(lambda ms: res.meter_provider.force_flush(timeout_millis=ms))
+    logs = _scores.provider()  # The private logs pipeline of score() is always SDK-created.
+    if logs is not None:
+        actions.append(lambda ms: logs.shutdown())
     if not run_bounded(actions, deadline, res.control, token):
         _state["stats"].drop_pending()
+        _scores.drop_pending()
 
 
 def _atexit(timeout_s: float) -> None:

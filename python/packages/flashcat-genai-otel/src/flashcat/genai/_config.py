@@ -64,6 +64,7 @@ class Settings:
     vcs_revision: str | None = None
     code_location: bool = True
     propagate_traceparent: bool = True
+    logs_endpoint: str | None = None  # Used only by score() (contract §10).
 
 
 def _env(name: str) -> str | None:
@@ -223,6 +224,12 @@ def resolve(
     if metrics_ep is None and ep and ep.endswith("/v1/traces"):
         metrics_ep = ep[: -len("/v1/traces")] + "/v1/metrics"
 
+    # Scores go out as OTLP log records (contract §10): FLASHCAT_LOGS_ENDPOINT > OTEL_EXPORTER_OTLP_LOGS_ENDPOINT >
+    # the traces endpoint with /v1/traces replaced by /v1/logs (the same derivation as the metrics endpoint).
+    logs_ep = _env("FLASHCAT_LOGS_ENDPOINT") or _env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+    if logs_ep is None and ep and ep.endswith("/v1/traces"):
+        logs_ep = ep[: -len("/v1/traces")] + "/v1/logs"
+
     key = api_key or _env("FLASHCAT_API_KEY")
     auth_header = None
     if key is None:
@@ -275,4 +282,5 @@ def resolve(
         vcs_revision=revision,
         code_location=code_loc,
         propagate_traceparent=propagate,
+        logs_endpoint=logs_ep,
     )

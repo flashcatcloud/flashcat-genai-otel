@@ -11,6 +11,11 @@ uv workspace.
 
 See the cross-language contract in `../spec/contract.md`.
 
+Scores (since 0.4.0): `genai.score("user_feedback", value=False, trace_id=saved_trace_id)` sends an evaluation result
+for a run, span or session as an OTLP log event; the logs endpoint is `FLASHCAT_LOGS_ENDPOINT`, by default the traces
+endpoint with `/v1/traces` replaced by `/v1/logs`. See the "Scores" section of
+`packages/flashcat-genai-otel/README.md` and §10 of the contract.
+
 ```bash
 uv sync && uv run pytest
 ```

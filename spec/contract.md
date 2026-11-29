@@ -16,6 +16,7 @@ Precedence follows this order. **Explicit arguments > `FLASHCAT_*` > standard `O
 | Environment | `FLASHCAT_ENVIRONMENT` | `deployment.environment.name` / `deployment.environment` | `prod` | — |
 | Ingest endpoint | `FLASHCAT_ENDPOINT` | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/traces` | None | Must be a full `http(s)` URL with a path. The SDK does not add a port automatically |
 | Metrics endpoint | `FLASHCAT_METRICS_ENDPOINT` | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Replace `/v1/traces` with `/v1/metrics` | — |
+| Logs endpoint (scores, §10) | `FLASHCAT_LOGS_ENDPOINT` | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | Replace `/v1/traces` with `/v1/logs` | — |
 | Credentials | `FLASHCAT_API_KEY` (`keyID:secret`) | `Authorization` in `OTEL_EXPORTER_OTLP_(TRACES_)HEADERS` | None | A missing `:` is reported as a problem. The SDK handles Basic encoding |
 | Content | `FLASHCAT_CAPTURE_CONTENT` | `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | Capture off | TypeScript, Go, and Java support only `false` / `span` (and the synonyms `off`, `no_content`, and `span_only`). Values such as `event` are reported as a problem and disable capture. Invalid environment variable values always log a problem and disable capture. The environment value `true` is treated as `span`. Only invalid explicit arguments raise an exception |
 | Disable switch | `FLASHCAT_DISABLED` | `OTEL_SDK_DISABLED` | Off | When set, init only returns diagnostics |
@@ -197,12 +198,16 @@ The return value of `init()` has the same structure as `diagnostics()`, with the
     {"lib": "anthropic", "source": "native", "status": "installed", "lib_version": "1.8.0"}
   ],
   "export": {"ok": 120, "network": 0, "dropped_queue_full": 0, "dropped_timeout": 0, "last_error": null},
-  "semantics": {"orphan_inference_spans": 0, "nested_inference_spans": 0, "masked_spans": 0, "truncated_spans": 0}
+  "semantics": {"orphan_inference_spans": 0, "nested_inference_spans": 0, "masked_spans": 0, "truncated_spans": 0},
+  "scores": {"sent": 3, "dropped_no_subject": 0, "dropped_invalid": 0, "dropped_unavailable": 0, "source_replaced": 0,
+             "metadata_dropped": 0, "pipeline": "active",
+             "export": {"ok": 3, "network": 0, "dropped_queue_full": 0, "rejected_log_records": 0, "last_error": null}}
 }
 ```
 
 - `sdk.language` is one of `python / nodejs / go / java`.
 - `service_version`, `vcs_revision`, `code_location`, and `propagate_traceparent` report the effective values of the §1 settings (Python first, other languages follow). `propagate_traceparent.hooks` lists the patched client methods, `pending` lists installed client libraries that have not been imported yet (they are patched on import), an optional `failed` maps a hook to its install error, and an optional `errors` (`count`, `last` exception type) counts errors raised inside hooks while handling requests. `semantics.annotate_dropped` counts what annotate dropped (`tool_definitions`: calls whose definitions could not be serialized; `request`: ignored request entries).
+- `scores` appears only after the first `score()` call (§10). `export` there counts log records, separately from the span counts in the top-level `export`.
 - `instrumentations[].source` is one of `upstream / native / openinference / flashcat`. When different sources instrument different APIs in the same library, report separate entries and distinguish them with the optional `api` field (in Java, the Java Agent instruments openai-java's `chat_completions` and `embeddings`, while the Flashcat extension instruments `responses`). The `status` values are `installed / not_present / disabled / skipped_conflict / skipped_version / instrumentation_not_installed / already_instrumented / failed`, plus `loaded_before_init` (the target library in Node.js loaded before initialization, so it could not be patched) and `not_patched` (runtime confirms the library is in use but the patch did not take effect, for example when Next.js, webpack, or esbuild bundled it in Node.js. The status changes from `installed` to `not_patched` at runtime).
 - In the following cases, the application can run normally and diagnostics can look normal while model data is missing. Add a `problems` entry and log one WARN line per cause.
   - The target library is installed but its instrumentation package is missing (`instrumentation_not_installed`), such as a Node.js project using openai 7.x without the OpenInference package.
@@ -215,7 +220,7 @@ The return value of `init()` has the same structure as `diagnostics()`, with the
 
 ## 9. Lifecycle
 
-The SDK provides `flush(timeout)` and `shutdown(timeout)`. When the process exits, the SDK automatically flushes and shuts down within `shutdown_timeout` (5 seconds by default, configurable with `FLASHCAT_SHUTDOWN_TIMEOUT`). `shutdown` closes only providers created by the SDK.
+The SDK provides `flush(timeout)` and `shutdown(timeout)`. When the process exits, the SDK automatically flushes and shuts down within `shutdown_timeout` (5 seconds by default, configurable with `FLASHCAT_SHUTDOWN_TIMEOUT`). `shutdown` closes only providers created by the SDK. The private logs pipeline of `score()` (§10) is SDK-created and follows the same rules as traces: it is flushed and shut down by the same calls and deadline, and log records dropped at the deadline count toward `scores.export.dropped_timeout`.
 
 `shutdown_timeout` is a **total deadline** shared by all steps.
 
@@ -226,4 +231,53 @@ The SDK provides `flush(timeout)` and `shutdown(timeout)`. When the process exit
 
 The benchmark program must exit no more than `shutdown_timeout + 1` seconds after the application finishes when the ingest endpoint refuses connections or blackholes requests (accepts connections without responding). All data must reach a healthy endpoint. All data must also arrive when the first request fails (with a 503 or a dropped connection) and the endpoint then recovers.
 
+## 10. Scores
 
+`score()` records an evaluation result (user feedback, a business outcome, the verdict of the customer's own evaluation tool) for a run, a span or a session. Python first (since 0.4.0); the other languages will follow. Scores can also be written without the SDK through the ingest endpoint's `POST /v1/scores`.
+
+```python
+genai.score("ticket_resolved", value=True, source="outcome")              # inside a request: the current run
+genai.score("user_feedback", value=False, comment="Off topic", trace_id=saved_trace_id)  # later, from a saved trace ID
+genai.score("tool_output_ok", label="irrelevant", trace_id=t, span_id=s)  # one span
+genai.score("csat", value=4, session_id="order-3f9a1c2b7d")               # one session
+```
+
+`score(name, *, value=None, label=None, assessment=None, comment=None, source="feedback", author=None, trace_id=None, span_id=None, session_id=None, score_id=None, timestamp=None, metadata=None) -> bool`
+
+**Subject**, in this order:
+
+1. `span_id` (together with `trace_id`): the span. A `span_id` without a `trace_id` is invalid.
+2. `trace_id`: the run (the whole trace).
+3. A valid active span in the current context: the run of that span (its trace), **not** the span itself, so a call inside a tool function scores the whole task. Pass `span_id` to score a span.
+4. `session_id`: the session.
+5. None of these: return `False`, increment `scores.dropped_no_subject` and log one WARN line (once per process).
+
+`trace_id` and `span_id` are 32 and 16 hex characters (either case, not all zeros); other values are invalid. `None` and `""` count as not given.
+
+**Arguments.** `value` accepts `bool`, `int` and `float`; `bool` is checked first and stays a boolean, numbers are sent as doubles, and non-finite numbers are invalid. `label` and `comment` (the explanation) are strings. At least one of `value`, `label` and `comment` is required. `assessment` is `pass` or `fail`. `source` is `feedback`, `outcome` or `external`; any other value is sent as `feedback` and counted in `scores.source_replaced`. `timestamp` is a `datetime` (a naive one is local time) or Unix seconds; without it the current time is used. `metadata` is a dict that can be serialized to JSON; otherwise only the metadata is dropped and counted in `scores.metadata_dropped`. Any other invalid argument returns `False` and counts in `scores.dropped_invalid`.
+
+**Return value.** `True` means the event is queued for export, not that the ingest endpoint accepted it. Records the endpoint rejects through OTLP `partial_success` are counted in `scores.export.rejected_log_records`. The application never gets an exception from `score()` (§2); when the SDK fails, `score()` returns `False`.
+
+**Event.** One OTLP log record per call:
+
+| Field | Value |
+|---|---|
+| `event_name`, and the attribute `event.name` | `gen_ai.evaluation.result` |
+| `severity_number` | `INFO`; no body |
+| `time_unix_nano` | `timestamp` |
+| `trace_id`, `span_id`, `flags` | Explicit `trace_id`: that trace, `span_id` (or 0 for a run), flags SAMPLED. Active span: that span's context, including its `span_id` and trace flags. Session: empty |
+| `gen_ai.evaluation.name` | `name` |
+| `gen_ai.evaluation.score.value` | `value` (boolean or double), when given |
+| `gen_ai.evaluation.score.label` | `label`, when given |
+| `gen_ai.evaluation.explanation` | `comment`, when given |
+| `gen_ai.conversation.id` | `session_id`; for a run or span without one, the conversation ID of `session()` around the call, if any |
+| `flashcat.score.subject_type` | `run`, `span` or `session`, always written. The receiver cannot infer it from the trace fields, because a call inside a tool span carries that span's ID while scoring the run |
+| `flashcat.score.source` | `source` (always written; `feedback` by default) |
+| `flashcat.score.author`, `flashcat.score.assessment`, `flashcat.score.id` | `author`, `assessment`, `score_id`, when given |
+| `flashcat.score.metadata` | `metadata` as a JSON string, when given |
+
+Masking and truncation follow §6: L1 by key name and L3 truncation on every string attribute, and L2 on the explanation, which is content. Unlike span content, the explanation is masked whether or not content capture is on. Custom rules passed to `init(masking=...)` apply too.
+
+**Export.** A private `LoggerProvider`, never set as the global provider so the application's own logging is untouched, with a batch processor and an OTLP/HTTP protobuf log exporter. It is created on the first `score()` call, also in scenario C (the existing exporter there sends traces, not logs). Its resource is the trace provider's resource when that is an SDK provider (so the score's application matches the spans), otherwise the scenario A resource. Endpoint (§1): `FLASHCAT_LOGS_ENDPOINT`, then `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, then the traces endpoint with `/v1/traces` replaced by `/v1/logs`. Credentials, gzip, the timeout, bounded retries during shutdown and the counting layer are the same as for spans (§3), and export requests never carry a `traceparent`. `score()` returns `False` and counts in `scores.dropped_unavailable`, with the reason in `scores.pipeline`, when `init` was not called (`not_initialized`), the disable switch is on (`disabled`), `exporter` is `none` (also after init turned export off for a missing application name: `exporter_none`), there is no logs endpoint (`no_endpoint`) or no credentials (`no_api_key`), or shutdown has begun (`shut_down`). The settings of §1 that turn features on or off (code location, traceparent, content capture) do not affect `score()`.
+
+**Diagnostics.** `scores` (§8): `sent`, `dropped_no_subject`, `dropped_invalid`, `dropped_unavailable`, `source_replaced`, `metadata_dropped`, `pipeline` (`active` or the reason above) and `export` (`ok` counts accepted log records, `network`, `http_<code>`, `dropped_timeout`, `rejected_log_records`, `last_error`). The field is absent until `score()` is called.
