@@ -405,6 +405,21 @@ def test_shutdown_keeps_deadline_against_blackhole(blackhole, how):
     assert len(held) >= 1  # the record did reach the endpoint
 
 
+def test_score_after_shutdown_returns_false(collector, run_script):
+    out = run_script(f'''
+        import json
+        from flashcat import genai
+        genai.init(service_name="s", metrics=False, instrumentations=[])
+        first = genai.score("x", value=1, trace_id="{TRACE}")
+        genai.shutdown(2)
+        r = [first, genai.score("x", value=2, trace_id="{TRACE}")]
+        print("RESULT:" + json.dumps({{"r": r, "diag": genai.diagnostics()["scores"]}}))
+        ''', env(collector))
+    assert out["r"] == [True, False]
+    assert out["diag"]["dropped_unavailable"] == 1 and out["diag"]["pipeline"] == "shut_down"
+    assert out["diag"]["export"]["ok"] == 1 and len(collector.logs()) == 1
+
+
 def test_partial_success_counted(collector, run_script):
     from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsPartialSuccess, ExportLogsServiceResponse
 

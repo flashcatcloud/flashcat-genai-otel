@@ -221,6 +221,8 @@ def _build(state: dict) -> tuple[_Pipeline | None, str | None]:
 
 def _get_pipeline() -> tuple[_Pipeline | None, str | None]:
     global _pipeline, _unavailable, _final
+    if _state().get("shutdown_started"):
+        return None, "shut_down"  # also when the pipeline exists: it is closed or closing
     if _pipeline is not None:
         return _pipeline, None
     with _lock:
@@ -262,7 +264,10 @@ def snapshot() -> dict | None:
     out: dict[str, Any] = stats.snapshot()
     with _lock:
         pipe, reason = _pipeline, _unavailable
-    out["pipeline"] = "active" if pipe is not None else (reason or "not_created")
+    if _state().get("shutdown_started"):
+        out["pipeline"] = "shut_down"
+    else:
+        out["pipeline"] = "active" if pipe is not None else (reason or "not_created")
     if pipe is not None:
         out["export"] = pipe.stats.snapshot()
     else:
