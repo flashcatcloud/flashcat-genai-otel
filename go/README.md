@@ -7,7 +7,7 @@ Requires Go ≥ 1.25.0. Both the core and instrumentation modules depend on OTel
 
 | Module | Purpose |
 |---|---|
-| `github.com/flashcatcloud/flashcat-genai-otel/go` | Core module with `flashcatgenai.Init`, the semantic API, sessions, masking, and diagnostics |
+| `github.com/flashcatcloud/flashcat-genai-otel/go` | Core module with `flashcatgenai.Init`, the semantic API, sessions, masking, and diagnostics. Its subpackage `experiments` is the experiment runner (see [Experiments](#experiments)) |
 | `github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/openai` | Middleware for `github.com/openai/openai-go/v3` (also works with OpenAI-compatible APIs such as DeepSeek and Qwen) |
 | `github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/eino` | Callbacks for CloudWeGo Eino |
 | `github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/mcp` | Server middleware for the MCP Go SDK (`github.com/modelcontextprotocol/go-sdk`) |
@@ -15,10 +15,10 @@ Requires Go ≥ 1.25.0. Both the core and instrumentation modules depend on OTel
 ## Installation
 
 ```bash
-go get github.com/flashcatcloud/flashcat-genai-otel/go@v0.2.0
-go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/openai@v0.2.0   # if you use openai-go
-go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/eino@v0.2.0     # if you use Eino
-go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/mcp@v0.2.0      # if you use the MCP Go SDK
+go get github.com/flashcatcloud/flashcat-genai-otel/go@v0.3.0
+go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/openai@v0.3.0   # if you use openai-go
+go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/eino@v0.3.0     # if you use Eino
+go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/mcp@v0.3.0      # if you use the MCP Go SDK
 ```
 
 ```bash
@@ -162,7 +162,7 @@ If Eino's model component uses openai-go with the middleware above, one call pro
 ## MCP server (github.com/modelcontextprotocol/go-sdk)
 
 ```bash
-go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/mcp@v0.2.0
+go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/mcp@v0.3.0
 ```
 
 ```go
@@ -256,7 +256,7 @@ GenAI spans carry a boolean `flashcat.genai.root` attribute. It is `true` when t
 
 ## Masking and truncation
 
-These rules apply only to Flashcat's own export pipeline. It replaces values with `[REDACTED]` when attribute keys look like credentials (such as `authorization`, `api_key`, or `token`). When the content capture switch is on, it masks email addresses, identity card numbers, bank card numbers, and mobile phone numbers in content attributes. It truncates individual string attributes larger than 512 KiB and sets `flashcat.content_truncated=true`.
+These rules apply only to Flashcat's own export pipeline. It replaces values with `[REDACTED]` when attribute keys look like credentials (such as `authorization`, `api_key`, or `token`). When the content capture switch is on, and always on experiment spans, it masks email addresses, identity card numbers, bank card numbers, and mobile phone numbers in content attributes. It truncates individual string attributes larger than 512 KiB and sets `flashcat.content_truncated=true`.
 To add custom rules, use the following configuration.
 
 ```go
@@ -264,6 +264,61 @@ flashcatgenai.WithMasking(flashcatgenai.MaskingConfig{
 	ExtraPatterns: []flashcatgenai.MaskingPattern{{Name: "order", Pattern: `ORD-\d+`, Replacement: "[REDACTED:order]"}},
 })
 ```
+
+## Experiments
+
+Since 0.3.0, the subpackage `github.com/flashcatcloud/flashcat-genai-otel/go/experiments` runs your application over a dataset kept on the Flashcat platform, on your machine or in CI, and reports one result per sample: the platform shows pass rates, every run's full trace, and a sample-by-sample comparison of two experiments. Write the experiment as a small `main` program in the application's repository, next to the code it calls. The runner uses only the standard library and the SDK; the core package never imports it, so applications that do not import it are unaffected.
+
+```bash
+export FLASHCAT_ENDPOINT=<ingest endpoint>/v1/traces   # spans, as in production
+export FLASHCAT_API_KEY=<the application's ingest key>
+export FLASHCAT_PLATFORM_URL=<platform address>         # datasets and experiments
+export FLASHCAT_USER_TOKEN=<your personal token>
+export FLASHCAT_ENVIRONMENT=experiment                  # keep experiment traffic apart from prod
+go run ./experiments/retry_fix
+```
+
+```go
+import (
+	flashcatgenai "github.com/flashcatcloud/flashcat-genai-otel/go"
+	"github.com/flashcatcloud/flashcat-genai-otel/go/experiments"
+)
+
+sdk, _ := flashcatgenai.Init(ctx)                                    // as the application does; the runner calls Init itself when nothing did
+defer sdk.Shutdown(ctx)
+
+ds, err := experiments.PullDataset(ctx, "order-regression")          // options: experiments.WithVersion(3), experiments.WithApp("order-ops-agent")
+ds, err = experiments.CreateDataset(ctx, "name", []experiments.Record{{Input: map[string]any{"question": "…"}, ExpectedOutput: "…"}},
+	experiments.WithUnit("run"), experiments.WithDescription(""))
+ds, err = experiments.CreateDatasetFromCSV(ctx, "name", "cases.csv", experiments.CSVColumns{Input: []string{"question"}, ExpectedOutput: []string{"answer"}})
+
+task := func(ctx context.Context, input any, config map[string]any) (any, error) { // pass ctx down: that is how the application's spans join the run
+	return myAgent(ctx, input.(map[string]any)["question"].(string))
+}
+exact := experiments.NewEvaluator("exact_match", func(ctx context.Context, input, output, expected any) (any, error) {
+	return reflect.DeepEqual(output, expected), nil                  // bool / number / string / map / experiments.EvaluationResult
+})
+
+exp, err := experiments.New("retry-fix", task, ds,
+	experiments.WithEvaluators(exact, experiments.RemoteEvaluator("answer_relevance"), experiments.RemoteEvaluator("tool_selection")),
+	experiments.WithSummaryEvaluators(experiments.NewSummaryEvaluator("overall", func(ctx context.Context, rows []experiments.Row) (any, error) { return 0.8, nil })),
+	experiments.WithConfig(map[string]any{"prompt": "v2"}), experiments.WithDescription(""))
+results, err := exp.Run(ctx, experiments.WithMaxConcurrency(4), experiments.WithRuns(1), experiments.WithAbortOnError(false),
+	experiments.WithSampleSize(0), experiments.WithWaitTimeout(120*time.Second))
+fmt.Println(exp.URL())                                               // the experiment page
+for _, r := range results.Rows {
+	if r.Evaluations["exact_match"].Assessment == "fail" { /* … */ }
+}
+```
+
+- **`Run` options**: `WithMaxConcurrency` goroutines (default 1), `WithRuns` repetitions per sample (1 to 20), `WithAbortOnError(true)` stops at the first task error and finishes the experiment as failed (default: record the error and go on), `WithSampleSize` runs only the first N samples for a trial run (0 runs all), `WithWaitTimeout` is how long to wait at the end for deferred platform evaluators (default 120 seconds, 0 does not wait).
+- **Each record is its own trace**, rooted at an experiment span started from `context.Background()`, so the caller's span and session do not leak in. Spans the application creates from the `ctx` the task receives (model calls, tools) are part of it and carry `flashcat.experiment.id` and `flashcat.dataset.item_id`, which keep them out of production views, metrics and online evaluation. **Pass `ctx` down**: a part of the application that starts spans from another context is not part of the run and counts as production traffic, which is also why a non-production `FLASHCAT_ENVIRONMENT` is recommended. The experiment span always records the sample input and the task output (masked like content); spans inside the task follow `FLASHCAT_CAPTURE_CONTENT`, so set it to `span` to see every step.
+- **Tools really run.** Point tools that write (orders, refunds, messages) at a test environment or replace them.
+- **Evaluators.** Local evaluators run in your process after the experiment span ends: `true` / `false` is pass / fail, a number is a score, a string is a label, and a `map[string]any` or `experiments.EvaluationResult` can combine `value` or `label` with `assessment` (`pass` / `fail`) and `explanation`; a returned error, a panic, `nil` or other types are recorded as evaluator errors. Names are normalized to lower case with `_`. `experiments.RemoteEvaluator("name")` uses a platform evaluator of the application's business group. One that reads only the input and output (and the sample's expected output) is evaluated right away. One that reads the run's steps (tool calls, retrieved context) is **deferred**: the platform evaluates it once the run is stored, and `Run` waits for those results at the end, up to `WithWaitTimeout`. Results still missing then are `Status == "pending"` with `StatusReason == "wait_timeout"` (not evaluated in time, not a failure; `results.Unevaluated` counts them and `results.WaitSeconds` is how long the run waited); the platform keeps evaluating them and the experiment page fills them in. Summary evaluators get all rows once at the end, after the deferred results. Evaluators are skipped for records whose task failed.
+- **Results.** `results.Rows` has, per record, `ItemKey`, `RunIndex`, `TraceID`, `SpanID`, `Input`, `Output`, `ExpectedOutput`, `Evaluations` (name to `EvaluationResult`), `Error` and `DurationMs`; `results.Summary` is the platform's summary at finish. A summary with pass rates is printed to stderr. Decide the exit code in CI yourself.
+- **Errors.** A missing platform address or token, a disabled SDK and platform refusals (unknown or unsupported evaluator, no permission) return an `*experiments.Error` with `Code`, `Message` and `Hint` before the first record runs. Rate limits and transient platform errors are retried. If the runner fails or `ctx` is cancelled after the experiment was created, the experiment is finished as failed.
+
+See §11 of the [contract](../spec/contract.md) for the span attributes and the platform API.
 
 ## Using an existing OTel setup
 

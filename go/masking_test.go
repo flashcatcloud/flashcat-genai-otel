@@ -183,3 +183,31 @@ func TestMaskingExporterWrapsSpans(t *testing.T) {
 		t.Fatalf("counters: masked %d→%d truncated %d→%d", before, global.masked.Load(), beforeT, global.truncated.Load())
 	}
 }
+
+func TestMaskingExporterMasksExperimentSpansWithCaptureOff(t *testing.T) {
+	sink := tracetest.NewInMemoryExporter()
+	m, _ := newMasker(MaskingConfig{})
+	exp := &maskingExporter{next: sink, m: m, content: false}
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	msg := `[{"role":"user","parts":[{"type":"text","content":"call 13812345678"}]}]`
+	_, s := tp.Tracer("t").Start(context.Background(), "experiment x")
+	s.SetAttributes(attribute.String("flashcat.span.kind", "experiment"), attribute.String("gen_ai.input.messages", msg))
+	s.End()
+	_, o := tp.Tracer("t").Start(context.Background(), "other")
+	o.SetAttributes(attribute.String("gen_ai.input.messages", msg))
+	o.End()
+	got := map[string]map[string]attribute.Value{}
+	for _, sp := range sink.GetSpans() {
+		attrs := map[string]attribute.Value{}
+		for _, kv := range sp.Attributes {
+			attrs[string(kv.Key)] = kv.Value
+		}
+		got[sp.Name] = attrs
+	}
+	if v := got["experiment x"]["gen_ai.input.messages"].AsString(); strings.Contains(v, "13812345678") || !strings.Contains(v, "[REDACTED:phone]") {
+		t.Fatalf("experiment span not masked: %s", v)
+	}
+	if v := got["other"]["gen_ai.input.messages"].AsString(); v != msg {
+		t.Fatalf("other spans must stay unchanged while capture is off: %s", v)
+	}
+}

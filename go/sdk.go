@@ -21,10 +21,24 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
+	"github.com/flashcatcloud/flashcat-genai-otel/go/internal/expctx"
 )
 
 // global holds process-wide state. The SDK initializes once per process, like the OTel global provider.
 var global = newGlobalState()
+
+func init() {
+	// Let the experiment runner (package experiments) find the SDK handle without a public API.
+	expctx.SetSDKFunc(func() any {
+		global.mu.Lock()
+		defer global.mu.Unlock()
+		if global.sdk == nil {
+			return nil
+		}
+		return global.sdk
+	})
+}
 
 type globalState struct {
 	mu        sync.Mutex
