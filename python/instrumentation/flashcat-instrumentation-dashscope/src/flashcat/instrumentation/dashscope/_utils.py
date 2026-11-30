@@ -21,16 +21,19 @@ See UPSTREAM.md for differences.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 from urllib.parse import urlparse
 
 from opentelemetry.util.genai.types import (
+    FunctionToolDefinition,
     InputMessage,
     OutputMessage,
     TextPart,
     ToolCallRequestPart,
     ToolCallResponsePart,
 )
+from opentelemetry.util.genai.utils import gen_ai_json_dumps
 
 PROVIDER = "dashscope"
 _MISSING = object()
@@ -148,6 +151,33 @@ def output_messages(response: Any) -> tuple[list[OutputMessage], list[str]]:
     return msgs, reasons
 
 
+def tool_definitions(tools: Any) -> list[FunctionToolDefinition] | None:
+    """Convert DashScope function tools, the same shape as OpenAI's, the way the OpenAI instrumentation does.
+
+    [{"type": "function", "function": {"name", "description", "parameters"}}] becomes gen_ai.tool.definitions.
+    Other tool types are skipped, as in the OpenAI chat instrumentation.
+    """
+    if not tools or not isinstance(tools, (list, tuple)):
+        return None
+    out: list[FunctionToolDefinition] = []
+    for tool in tools:
+        if safe_get(tool, "type") != "function":
+            continue
+        function = safe_get(tool, "function")
+        if function and not isinstance(function, (str, bytes)):  # skip malformed items such as "function": "name"
+            out.append(FunctionToolDefinition(name=safe_get(function, "name") or "", description=safe_get(function, "description"),
+                                              parameters=safe_get(function, "parameters")))
+    if not out:
+        return None
+    try:
+        # util-genai serializes the definitions together with usage and messages at the end of the span; an
+        # unserializable value would lose all of them, so leave the definitions out instead.
+        gen_ai_json_dumps([dataclasses.asdict(d) for d in out])
+    except Exception:  # noqa: BLE001
+        return None
+    return out
+
+
 def apply_request(invocation: Any, call_kwargs: dict) -> None:
     """Read request parameters. DashScope 2.x uses explicit keyword parameters and 1.x accepts the same names in kwargs."""
     params = call_kwargs.get("parameters") or {}
@@ -171,6 +201,10 @@ def apply_request(invocation: Any, call_kwargs: dict) -> None:
         invocation.request_stream = bool(p("stream"))
     if invocation.should_capture_content:
         invocation.input_messages = input_messages(call_kwargs)
+        # Like other content, tool definitions are written only when content capture to spans is on (util-genai decides).
+        definitions = tool_definitions(p("tools"))
+        if definitions:
+            invocation.tool_definitions = definitions
 
 
 def apply_usage(invocation: Any, usage: Any) -> None:

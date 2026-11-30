@@ -12,8 +12,11 @@ from typing import Sequence
 
 import requests
 from opentelemetry.exporter.otlp.proto.http import Compression
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk._logs import ReadableLogRecord
+from opentelemetry.sdk._logs.export import LogRecordExporter, LogRecordExportResult
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.sdk.metrics.export import MetricExportResult
@@ -28,11 +31,18 @@ def basic_auth(api_key: str) -> str:
 
 
 class ExportStats:
-    """Track export counts by outcome for the diagnostics export field (contract §8)."""
+    """Track export counts by outcome for the diagnostics export field (contract §8).
 
-    def __init__(self) -> None:
+    Spans and metrics share one instance (diagnostics "export"). Log records exported for score() use their own
+    instance created with signal="logs" (diagnostics "scores.export", contract §10), so "ok" never mixes spans and
+    log records.
+    """
+
+    def __init__(self, signal: str = "spans") -> None:
         self._lock = threading.Lock()
         self.counts: dict[str, int] = {"ok": 0, "network": 0, "dropped_queue_full": 0}
+        if signal == "logs":
+            self.counts["rejected_log_records"] = 0
         self.last_error: str | None = None
         self.last_status: int | None = None
         self._pending: dict[object, tuple[str, int]] = {}
@@ -50,7 +60,7 @@ class ExportStats:
     def drop_pending(self) -> None:
         with self._lock:
             for signal, size in self._pending.values():
-                key = "dropped_timeout" if signal == "spans" else "metrics_dropped_timeout"
+                key = "dropped_timeout" if signal in ("spans", "logs") else "metrics_dropped_timeout"
                 self.counts[key] = self.counts.get(key, 0) + size
             if self._pending:
                 self.last_error = "导出超过截止时间，已放弃等待"
@@ -93,16 +103,22 @@ def _retry_after(response: requests.Response) -> float | None:
 class _RecordingSession(requests.Session):
     """Record each request's HTTP status code and partial_success because OTLPSpanExporter reports only SUCCESS or FAILURE."""
 
-    def __init__(self, control: ExportControl, timeout_s: float) -> None:
+    # Export requests never carry a traceparent, even when a synchronous span processor exports inside a model span.
+    _flashcat_no_traceparent = True
+
+    def __init__(self, control: ExportControl, timeout_s: float, keep_body: bool = False) -> None:
         super().__init__()
         self._control = control
         self._timeout_s = timeout_s
+        # Keep the body of a successful response (the logs exporter reads partial_success from it).
+        self._keep_body = keep_body
         self.local = threading.local()
 
     def begin(self) -> None:
         self.local.deadline = None
         self.local.status = None
         self.local.error = None
+        self.local.body = None
 
     def _deadline(self) -> float | None:
         deadline = self._control.deadline()
@@ -145,6 +161,8 @@ class _RecordingSession(requests.Session):
                 self.local.status = resp.status_code
                 if resp.status_code < 300:
                     self.local.error = None
+                    if self._keep_body:
+                        self.local.body = resp.content
                     return resp
                 body = resp.text[:300] if resp.content else ""
                 self.local.error = f"HTTP {resp.status_code} {body}".strip()
@@ -193,8 +211,7 @@ class CountingExporter(SpanExporter):
         elif status == "network" or status is None:
             self._stats.inc("network", error=getattr(self._session.local, "error", "export failed"))
         else:
-            bucket = f"http_{status}" if status in (400, 401, 403, 413, 429) else ("http_5xx" if status >= 500 else f"http_{status}")
-            self._stats.inc(bucket, error=getattr(self._session.local, "error", None))
+            self._stats.inc(_status_bucket(status), error=getattr(self._session.local, "error", None))
         return result
 
     def shutdown(self) -> None:
@@ -202,6 +219,80 @@ class CountingExporter(SpanExporter):
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return self._inner.force_flush(timeout_millis)
+
+
+def _status_bucket(status: int) -> str:
+    return f"http_{status}" if status in (400, 401, 403, 413, 429) else ("http_5xx" if status >= 500 else f"http_{status}")
+
+
+def _rejected_log_records(body: bytes | None) -> tuple[int, str]:
+    """Read partial_success from an ExportLogsServiceResponse body. An empty or unparsable body means nothing rejected."""
+    if not body:
+        return 0, ""
+    try:
+        from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceResponse  # noqa: PLC0415
+
+        resp = ExportLogsServiceResponse()
+        resp.ParseFromString(body)
+        ps = resp.partial_success
+        return max(0, int(ps.rejected_log_records)), ps.error_message
+    except Exception:  # noqa: BLE001  A body that is not protobuf (for example JSON from a proxy) is ignored.
+        return 0, ""
+
+
+class CountingLogExporter(LogRecordExporter):
+    """Count log record exports like CountingExporter counts spans, plus partial_success.rejected_log_records.
+
+    OTLPLogExporter reports only SUCCESS or FAILURE; the HTTP status and the response body come from _RecordingSession.
+    "ok" counts the records the receiver accepted (the batch minus the rejected ones).
+    """
+
+    def __init__(self, inner: OTLPLogExporter, session: _RecordingSession, stats: ExportStats) -> None:
+        self._inner = inner
+        self._session = session
+        self._stats = stats
+
+    def export(self, batch: Sequence[ReadableLogRecord]) -> LogRecordExportResult:
+        deadline = self._session._control.deadline()
+        if deadline is not None and deadline <= time.monotonic():
+            self._stats.inc("dropped_timeout", len(batch), error="导出超过截止时间")
+            return LogRecordExportResult.FAILURE
+        token = self._stats.start_batch(len(batch), "logs")
+        self._session.begin()
+        try:
+            result = self._inner.export(batch)
+        except Exception as e:  # Keep SDK failures from affecting application code.
+            self._session.local.error = f"{type(e).__name__}: {e}"
+            result = LogRecordExportResult.FAILURE
+        if not self._stats.finish_batch(token):
+            return LogRecordExportResult.FAILURE
+        status = getattr(self._session.local, "status", None)
+        if result is LogRecordExportResult.SUCCESS:
+            rejected, message = _rejected_log_records(getattr(self._session.local, "body", None))
+            rejected = min(rejected, len(batch))
+            self._stats.inc("ok", len(batch) - rejected)
+            if rejected:
+                self._stats.inc("rejected_log_records", rejected, error=f"partial_success: {message}".strip())
+        elif status == "network" or status is None:
+            self._stats.inc("network", error=getattr(self._session.local, "error", "export failed"))
+        else:
+            self._stats.inc(_status_bucket(status), error=getattr(self._session.local, "error", None))
+        return result
+
+    def shutdown(self) -> None:
+        self._inner.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._inner.force_flush(timeout_millis)
+
+
+def log_exporter(endpoint: str, auth_header: str | None, timeout_s: float, stats: ExportStats,
+                 control: ExportControl | None = None) -> CountingLogExporter:
+    """OTLP/HTTP protobuf log exporter with the same auth, gzip, timeout and bounded retries as span_exporter."""
+    session = _RecordingSession(control or ExportControl(), timeout_s, keep_body=True)
+    headers = {"Authorization": auth_header} if auth_header else None
+    inner = OTLPLogExporter(endpoint=endpoint, headers=headers, timeout=timeout_s, compression=Compression.Gzip, session=session)
+    return CountingLogExporter(inner, session, stats)
 
 
 class _DeadlineMetricExporter(OTLPMetricExporter):

@@ -226,3 +226,61 @@ def test_uninstrument_stops_spans(server, spans):
     Generation.call(model="qwen-plus", prompt="x")
     assert spans.get_finished_spans() == ()
     DashScopeInstrumentor().instrument(tracer_provider=TracerProvider())  # Restore instrumentation for fixture teardown.
+
+
+TOOLS = [
+    {"type": "function", "function": {"name": "lookup_order", "description": "按订单号查询订单状态",
+                                      "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}},
+                                                     "required": ["order_id"]}}},
+    {"type": "function", "function": {"name": "search_faq", "description": "检索常见问题",
+                                      "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
+    {"type": "web_search"},  # not a function tool: skipped, as in the OpenAI instrumentation
+]
+
+
+def test_generation_tool_definitions(spans):
+    Generation.call(model="qwen-plus", messages=[{"role": "user", "content": "订单 A12345 到哪了"}], tools=TOOLS,
+                    result_format="message")
+    a = _one(spans).attributes
+    assert json.loads(a["gen_ai.tool.definitions"]) == [
+        {"name": "lookup_order", "description": "按订单号查询订单状态",
+         "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]},
+         "type": "function"},
+        {"name": "search_faq", "description": "检索常见问题",
+         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}, "type": "function"},
+    ]
+
+
+def test_generation_without_tools_has_no_definitions(spans):
+    Generation.call(model="qwen-plus", messages=[{"role": "user", "content": "你好"}], result_format="message")
+    assert "gen_ai.tool.definitions" not in _one(spans).attributes
+
+
+def test_generation_tool_definitions_follow_content_capture(spans, monkeypatch):
+    DashScopeInstrumentor().uninstrument()
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "NO_CONTENT")
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    DashScopeInstrumentor().instrument(tracer_provider=provider)
+    Generation.call(model="qwen-plus", messages=[{"role": "user", "content": "订单 A12345 到哪了"}], tools=TOOLS,
+                    result_format="message", temperature=0.2)
+    a = _one(exporter).attributes
+    assert "gen_ai.tool.definitions" not in a and "gen_ai.input.messages" not in a
+    assert a["gen_ai.request.temperature"] == 0.2  # request parameters do not depend on content capture
+
+
+
+def test_unserializable_tool_definitions_are_left_out():
+    """The DashScope SDK itself rejects such values in a request, so this guards the conversion only: util-genai writes
+    the definitions together with usage and messages, and an unserializable value would lose all of them."""
+    from flashcat.instrumentation.dashscope import _utils as u
+
+    good = {"type": "function", "function": {"name": "lookup_order", "description": "x", "parameters": {"type": "object"}}}
+    bad = {"type": "function", "function": {"name": "lookup_order", "description": "x",
+                                            "parameters": {"type": "string", "enum": {"a", "b"}}}}
+    assert [d.name for d in u.tool_definitions([good])] == ["lookup_order"]
+    assert u.tool_definitions([good, bad]) is None
+    # A malformed item is skipped instead of becoming a definition with an empty name.
+    assert [d.name for d in u.tool_definitions([{"type": "function", "function": "notadict"}, good])] == ["lookup_order"]
+    assert u.tool_definitions([{"type": "function", "function": "notadict"}]) is None
