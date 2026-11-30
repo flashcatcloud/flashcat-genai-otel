@@ -285,11 +285,11 @@ Masking and truncation follow §6: L1 by key name and L3 truncation on every str
 
 ## 11. Experiments
 
-An experiment runs the application over a platform dataset on the developer's machine (or in CI) and reports one result per sample. Python first (since 0.5.0). The runner lives in the subpackage `flashcat.genai.experiments`, which the main package never imports, and uses only the standard library. Applications in production use the main package as before; the only addition there is the handling of two experiment marks at span start.
+An experiment runs the application over a platform dataset on the developer's machine (or in CI) and reports one result per sample. Python (since 0.5.0) and Go (since 0.3.0) have runners that follow the same protocol. The runner lives in a subpackage, `flashcat.genai.experiments` in Python and `github.com/flashcatcloud/flashcat-genai-otel/go/experiments` in Go, which the main package never imports; it uses only the standard library (Go also uses the OpenTelemetry modules the SDK already depends on). Applications in production use the main package as before; the only additions there are the handling of two experiment marks at span start and L2 masking of experiment spans (§6).
 
 ### 11.1 Experiment marks
 
-The runner stores the experiment ID and the sample's `item_key` under private Context keys. **At span start** the session processor (§5) writes them to every new span in that scope; when the keys are absent it copies them from an in-process parent span that carries the attributes. A value already on the span is kept.
+The runner stores the experiment ID and the sample's `item_key` under private Context keys (in Go, a context key in an internal package of the module). **At span start** the session processor (§5) writes them to every new span in that scope; when the keys are absent it copies them from an in-process parent span that carries the attributes. A value already on the span is kept.
 
 | Attribute | Where | Value |
 |---|---|---|
@@ -298,12 +298,12 @@ The runner stores the experiment ID and the sample's `item_key` under private Co
 | `flashcat.span.kind` | Experiment span only | `experiment` |
 | `flashcat.experiment.run_index` | Experiment span only | Which repetition of the sample, from 1 (int) |
 | `flashcat.experiment.name`, `flashcat.dataset.name` | Experiment span only | Experiment name, dataset name |
-| `gen_ai.input.messages`, `gen_ai.output.messages` | Experiment span only | The sample input and the task's return value, written like the input and output of the `workflow` / `agent` decorators (§4): one text message holding the JSON text of the value (strings as they are), truncated at 32768 characters with `flashcat.content.input_chars` / `output_chars`. Written **whatever the content capture switch says**; L2 masking always applies to them (§6) |
+| `gen_ai.input.messages`, `gen_ai.output.messages` | Experiment span only | The sample input and the task's return value, written like the input and output of the `workflow` / `agent` decorators (§4): one text message holding the JSON text of the value (strings as they are), truncated at 32768 characters with `flashcat.content.input_chars` / `output_chars` and `flashcat.content_truncated`. Written **whatever the content capture switch says**; L2 masking always applies to them (§6) |
 
-- **One trace per record.** The experiment span is started in an empty Context, so it has no parent even when `run()` is called inside a span or `session()`. Model and tool spans the task creates are its descendants and carry the two marks. With several worker threads each record has its own Context, so marks never cross records.
-- If the task raises, the experiment span gets status `ERROR` and an exception event, and no output.
-- Local evaluators run after the experiment span ends, still under the marks, so a model call they make is a separate trace that stays out of production views.
-- Marks travel within the process only. Spans from threads the application starts without passing the Context, and spans of services the task calls, carry no marks; use a non-production `FLASHCAT_ENVIRONMENT` for experiments. The runner warns when the environment is `prod`.
+- **One trace per record.** The experiment span is started in an empty Context (in Go, a context derived from `context.Background()` that is cancelled with the caller's `ctx`), so it has no parent even when the run starts inside a span or `session()`. Model and tool spans the task creates are its descendants and carry the two marks. With several worker threads or goroutines each record has its own Context, so marks never cross records.
+- If the task raises (Go: returns an error or panics), the experiment span gets status `ERROR` and an exception event, and no output.
+- Local evaluators run after the experiment span ends, still under the marks, so a model call they make is a separate trace that stays out of production views. Summary evaluators run under the experiment ID alone.
+- Marks travel within the process only. Spans from threads the application starts without passing the Context (in Go: code that does not pass the task's `ctx` down), and spans of services the task calls, carry no marks; use a non-production `FLASHCAT_ENVIRONMENT` for experiments. The runner warns when the environment is `prod`.
 
 ### 11.2 Configuration
 
@@ -313,46 +313,93 @@ The runner stores the experiment ID and the sample's `item_key` under private Co
 | Personal token | `FLASHCAT_USER_TOKEN` | None; required by the runner. The platform must have token authentication enabled |
 | Token header name | `FLASHCAT_USER_TOKEN_HEADER` | `X-User-Token` |
 
-Spans still go out with `FLASHCAT_ENDPOINT` and `FLASHCAT_API_KEY` (§1). The runner calls `init()` itself when the script has not. Without the platform address or the token, `run()`, `pull_dataset()` and `create_dataset()` raise before sending any request.
+Spans still go out with `FLASHCAT_ENDPOINT` and `FLASHCAT_API_KEY` (§1). The runner calls `init()` (Go: `flashcatgenai.Init`) itself when the program has not. Without the platform address or the token, running an experiment, pulling a dataset and creating one fail before sending any request.
 
 ### 11.3 Platform API
 
 `POST <FLASHCAT_PLATFORM_URL>/api/n9e-plus/agentobs/<path>` with `Content-Type: application/json` and the token header. Timeout 30 seconds; 310 seconds for `experiment/evaluate` (the platform's upper limit for its evaluate timeout, 300 seconds, plus 10, so the platform always answers first and a slow evaluation is not retried). Responses are `{"dat": ..., "err": ""}`:
 
 - A non-empty `err` (authentication, license, permission) and HTTP 4xx fail at once.
-- Business errors are `dat.error = {"code", "message", "hint"}`. `too_many_requests` and `backend_error` are retried after 2, 8 and 30 seconds; network errors and HTTP 5xx are retried the same way; any other code fails at once. Errors surface as `ExperimentError` with `code`, `message` and `hint`.
+- Business errors are `dat.error = {"code", "message", "hint"}`. `too_many_requests` and `backend_error` are retried after 2, 8 and 30 seconds; network errors and HTTP 5xx are retried the same way; any other code fails at once. Errors surface with `code`, `message` and `hint`: `ExperimentError` in Python, `*experiments.Error` in Go.
 
 | Path | Request | Response (`dat`) |
 |---|---|---|
 | `dataset/pull` | `{"app", "name", "version": 0, "page": 1, "limit": 500}`; `version` 0 is the latest. Later pages repeat the version the first page returned | `{"dataset": {"id", "app", "name", "unit", "version", "items", "description"}, "items": [sample], "total", "has_more"}`; a sample is `{"item_key", "input", "expected_output", "metadata", ...}` |
 | `dataset/create` | `{"app", "name", "description", "unit": "run", "items": [{"input", "expected_output", "metadata"}]}` | `{"dataset": {...}, "added", "skipped_duplicate", "skipped_too_large"}`; the runner then pulls the returned version to get the item keys. On `already_exists` (typically a retried create whose first attempt went through) the runner pulls the latest version of that dataset |
-| `experiment/create` | `{"app", "env", "dataset_id", "dataset_version", "name", "description", "config", "code_ref", "sdk": "python/<version>", "runs", "items", "evaluators": [{"name", "kind": "local" \| "platform"}]}` | `{"experiment": {"id", ...}, "url", "evaluators": [...], "hints": [...]}` |
-| `experiment/evaluate` | `{"experiment_id", "item_key", "run_index", "trace_id", "span_id", "evaluator", "input", "output"}`, once per platform evaluator and record | `{"score": {"name", "evaluator_id", "version", "data_type", "value", "label", "assessment", "explanation", "status", "status_reason", "score_id"}}` |
-| `experiment/record/add` | `{"experiment_id", "records": [{"item_key", "run_index", "trace_id", "span_id", "status": "ok" \| "error", "error", "duration_ms", "evaluations": [{"name", "data_type", "value", "label", "assessment", "explanation", "error"}]}]}`; `evaluations` holds local evaluators only | `{"accepted", "duplicates", "rejected": [{"index", "code", "message"}], "scores_accepted", "scores_rejected"}`. On `batch_too_large` (with the platform's limit in `max`) the runner resends the batch in pieces of `max` records and keeps that size |
-| `experiment/finish` | `{"experiment_id", "status": "finished" \| "failed", "error", "summary_evaluations": [{"name", "value", "label", "assessment", "explanation"}]}` | `{"experiment": {...}, "summary": {...}}` |
+| `experiment/create` | `{"app", "env", "dataset_id", "dataset_version", "name", "description", "config", "code_ref", "sdk": "python/<version>" \| "go/<version>", "runs", "items", "evaluators": [{"name", "kind": "local" \| "platform"}]}` | `{"experiment": {"id", ...}, "url", "evaluators": [{"name", "kind", "evaluator_id", "version", "mode": "local" \| "sync" \| "deferred", ...}], "hints": [...]}` |
+| `experiment/evaluate` | `{"experiment_id", "item_key", "run_index", "trace_id", "span_id", "evaluator", "input", "output"}`, once per `sync` platform evaluator and record | `{"score": {"name", "evaluator_id", "version", "data_type", "value", "label", "assessment", "explanation", "status", "status_reason", "score_id"}}` |
+| `experiment/record/add` | `{"experiment_id", "records": [{"item_key", "run_index", "trace_id", "span_id", "status": "ok" \| "error", "error", "duration_ms", "evaluations": [{"name", "data_type", "value", "label", "assessment", "explanation", "error"}]}]}`; `evaluations` holds local evaluators only | `{"accepted", "duplicates", "rejected": [{"index", "code", "message"}], "scores_accepted", "scores_rejected"}`; the platform creates the deferred evaluation tasks of new records. On `batch_too_large` (with the platform's limit in `max`) the runner resends the batch in pieces of `max` records and keeps that size |
+| `experiment/eval/list` | `{"experiment_id", "after_id", "limit": 500, "status": ""}`: tasks with an `id` above `after_id`, in `id` order; `status` `done` returns finished tasks only | `{"items": [{"id", "item_key", "run_index", "trace_id", "evaluator", "evaluator_id", "version", "status", "status_reason", "data_type", "value", "label", "assessment", "explanation", "score_id", "done_at"}], "counts": {"pending", "queued", "ok", "error", "skipped"}, "has_more", "server_time"}` (§11.7) |
+| `experiment/finish` | `{"experiment_id", "status": "finished" \| "failed", "error", "summary_evaluations": [{"name", "value", "label", "assessment", "explanation"}]}`, plus `"wait_seconds"` and `"unevaluated"` when the experiment has deferred evaluators (§11.7) | `{"experiment": {...}, "summary": {...}}` |
 
 `env` is the configured environment (§1), `code_ref` is `git rev-parse --short HEAD` (empty when that fails), and `items` is the number of samples after `sample_size`. `trace_id` and `span_id` are those of the experiment span, as 32 and 16 lowercase hex digits. Recording is idempotent per experiment, `item_key` and `run_index`.
 
 ### 11.4 Run order
 
-1. Check `FLASHCAT_PLATFORM_URL` and `FLASHCAT_USER_TOKEN`; call `init()` if needed. With the SDK disabled (`FLASHCAT_DISABLED` / `OTEL_SDK_DISABLED`) or no SDK tracer provider, spans would have all-zero IDs and the platform could not tell records apart, so the runner raises without creating the experiment. A missing ingest endpoint only turns export off and is allowed.
-2. `experiment/create`. A refusal (unknown or unsupported evaluator, no permission) raises before the first record runs.
-3. Log the returned hints, and a warning when content capture is off (spans inside the task then have no content) or the environment is `prod`.
-4. Run each sample `runs` times with `jobs` threads, each record in its own experiment span (§11.1). `duration_ms` is the task's wall time. A task error is recorded as `status = error`, `error = "<type>: <message>"` (at most 1024 characters) and the run continues; with `raise_errors=True` the run stops, the experiment is finished as `failed` and the error is raised.
-5. For each successful record, run the local evaluators (an exception is recorded as an evaluator error), then call `experiment/evaluate` for each platform evaluator. Evaluators are skipped for failed records. Records go to `experiment/record/add` in batches, at least every 2 seconds.
-6. `flush()` the spans, run the summary evaluators, then `experiment/finish`. If the runner itself fails or is interrupted, it still finishes the experiment as `failed` before re-raising; a killed process is closed by the platform after a period without records.
-7. Print a summary to stderr: per evaluator the pass rate with numerator and denominator, the average for numeric results, errors, and the experiment URL.
+1. Check `FLASHCAT_PLATFORM_URL` and `FLASHCAT_USER_TOKEN`; initialize the SDK if needed. With the SDK disabled (`FLASHCAT_DISABLED` / `OTEL_SDK_DISABLED`) or no SDK tracer provider, spans would have all-zero IDs and the platform could not tell records apart, so the runner fails without creating the experiment. A missing ingest endpoint only turns export off and is allowed.
+2. `experiment/create`. A refusal (unknown or unsupported evaluator, no permission) fails before the first record runs.
+3. Log the returned hints, and a warning when content capture is off (spans inside the task then have no content, and deferred evaluators cannot read tool arguments and results) or the environment is `prod`.
+4. Run each sample `runs` times with `jobs` threads (Go: `WithMaxConcurrency` goroutines), each record in its own experiment span (§11.1). `duration_ms` is the task's wall time. A task error is recorded as `status = error` with `error` set to `"<type>: <message>"` in Python and the error message in Go (at most 1024 characters), and the run continues; when told to stop on errors (`raise_errors=True`, `WithAbortOnError(true)`) the run stops, the experiment is finished as `failed` and the error is returned or raised.
+5. For each successful record, run the local evaluators (an exception, a returned error or a panic is recorded as an evaluator error), then handle each platform evaluator by the `mode` that `experiment/create` returned: `sync` calls `experiment/evaluate`; `deferred` makes no call and starts as `status = pending`. Evaluators are skipped (`skipped`, `task_error`) for failed records. Records go to `experiment/record/add` in batches, at least every 2 seconds.
+6. Flush the spans, wait for deferred results (§11.7), run the summary evaluators, then `experiment/finish`. If the runner itself fails or is interrupted (Go: `ctx` is cancelled), it still finishes the experiment as `failed` before returning the error; a killed process is closed by the platform after a period without records.
+7. Print a summary to stderr: per evaluator the pass rate with numerator and denominator, the average for numeric results, errors, skipped and pending results; for deferred evaluators how long the run waited and how many results were not evaluated in time; and the experiment URL.
 
 ### 11.5 Local evaluator results
 
-Names come from the function name, or `evaluator("name")`, normalized to `^[a-z][a-z0-9_]{0,63}$` (lower case, other characters become `_`, leading non-letters and trailing underscores dropped). Names must be unique across local and platform evaluators.
+Names come from the function name, or `evaluator("name")`, in Python and from `NewEvaluator(name, fn)` in Go, normalized to `^[a-z][a-z0-9_]{0,63}$` (lower case, other characters become `_`, leading non-letters and trailing underscores dropped). Names must be unique across local and platform evaluators.
 
-| Return value | `data_type` | `value` / `label` | `assessment` |
+| Return value (Python / Go) | `data_type` | `value` / `label` | `assessment` |
 |---|---|---|---|
 | `bool` | `boolean` | `value` `true` / `false` | `pass` / `fail` |
-| `int` / `float` (not `bool`, finite) | `numeric` | `value` | Empty |
-| `str` | `categorical` | `label` | Empty |
-| `dict` or `EvaluationResult` | `numeric` with a `value` (`boolean` when the value is a `bool`), else `categorical` with a `label`, else `boolean` with only an `assessment` (`value` 1 / 0) | As given | As given: `pass`, `fail` or empty; `explanation` as given |
-| `None` or anything else | — | — | Recorded as an error, `unsupported return type` |
+| `int` / `float` (not `bool`, finite); Go integer and float types | `numeric` | `value` | Empty |
+| `str` / `string` | `categorical` | `label` | Empty |
+| `dict` / `map[string]any`, or `EvaluationResult` | `numeric` with a `value` (`boolean` when the value is a `bool`), else `categorical` with a `label`, else `boolean` with only an `assessment` (`value` 1 / 0) | As given | As given: `pass`, `fail` or empty; `explanation` as given |
+| `None` / `nil` or anything else | — | — | Recorded as an error, `unsupported return type` |
 
-Not in this version: deferred platform evaluators that look at the whole run (`wait_timeout` is accepted and not used yet), passing marks across processes, and replaying recorded tool results.
+### 11.6 Go runner
+
+```go
+ds, err := experiments.PullDataset(ctx, "order-regression")          // WithVersion(3), WithApp("order-ops-agent")
+ds, err = experiments.CreateDataset(ctx, "name", []experiments.Record{{Input: map[string]any{"question": "…"}, ExpectedOutput: "…"}},
+    experiments.WithUnit("run"), experiments.WithDescription(""))
+ds, err = experiments.CreateDatasetFromCSV(ctx, "name", "cases.csv", experiments.CSVColumns{Input: []string{"question"}, ExpectedOutput: []string{"answer"}})
+
+task := func(ctx context.Context, input any, config map[string]any) (any, error) { return myAgent(ctx, input) }
+exact := experiments.NewEvaluator("exact_match", func(ctx context.Context, input, output, expected any) (any, error) {
+    return reflect.DeepEqual(output, expected), nil
+})
+exp, err := experiments.New("retry-fix", task, ds,
+    experiments.WithEvaluators(exact, experiments.RemoteEvaluator("answer_relevance"), experiments.RemoteEvaluator("tool_selection")),
+    experiments.WithSummaryEvaluators(experiments.NewSummaryEvaluator("overall", func(ctx context.Context, rows []experiments.Row) (any, error) { return 0.8, nil })),
+    experiments.WithConfig(map[string]any{"prompt": "v2"}), experiments.WithDescription(""))
+results, err := exp.Run(ctx, experiments.WithMaxConcurrency(4), experiments.WithRuns(1), experiments.WithAbortOnError(false),
+    experiments.WithSampleSize(0), experiments.WithWaitTimeout(120*time.Second))
+fmt.Println(exp.URL())
+```
+
+| Object | Fields |
+|---|---|
+| `Dataset` | `ID int64`, `App`, `Name`, `Unit string`, `Version int`, `Records []Record`, `Description` |
+| `Record` | `ItemKey string`, `Input any`, `ExpectedOutput any` (`nil` when absent), `Metadata map[string]any` |
+| `EvaluationResult` | `Assessment` (`pass` / `fail` / empty), `Value *float64` (1 / 0 for booleans), `Label`, `Explanation`, `Error`, `DataType`, `Status` (`ok` / `skipped` / `error` / `pending`), `StatusReason` |
+| `Results` | `ExperimentID int64`, `URL`, `Rows []Row`, `Summary map[string]any` (from `finish`), `SummaryEvaluations map[string]EvaluationResult`, `WaitSeconds float64`, `Unevaluated int` |
+| `Row` | `ItemKey`, `RunIndex int`, `TraceID`, `SpanID`, `Input`, `Output`, `ExpectedOutput any`, `Evaluations map[string]EvaluationResult`, `Error string`, `DurationMs int64` |
+| `*Error` | `Code`, `Message`, `Hint string`, `Details map[string]any`; returned for platform refusals and for runner errors (`missing_config`, `sdk_disabled`, `no_tracing`, `empty_dataset`, `bad_response`, `network_error`, `http_<status>`); read it with `errors.As` |
+
+- The options are shared by the five functions; each reads the ones that apply to it. `WithMaxConcurrency`, `WithRuns`, `WithAbortOnError`, `WithSampleSize` (0 runs every sample) and `WithWaitTimeout` match Python's `jobs`, `runs`, `raise_errors`, `sample_size` and `wait_timeout`.
+- The task signature is `func(ctx context.Context, input any, config map[string]any) (any, error)`; a returned error or a panic marks the record as failed. Local evaluators are `func(ctx, input, output, expected any) (any, error)`, summary evaluators `func(ctx, rows []Row) (any, error)`.
+- `Input` and `ExpectedOutput` hold decoded JSON (strings, `float64`, `bool`, `[]any`, `map[string]any`).
+- With `WithAbortOnError(true)`, `Run` returns the results so far together with the error.
+
+### 11.7 Deferred evaluators
+
+A platform evaluator that reads more of the run than the input, output and expected output (tool calls, tool definitions, retrieved context, run columns) is evaluated by the platform after the run is stored; `experiment/create` returns it with `mode = deferred`. Span-level and session-level evaluators are refused at create.
+
+1. The runner never calls `experiment/evaluate` for it; the result starts as `status = pending`.
+2. `experiment/record/add` is unchanged; the platform creates one task per new record (`status = ok`) and deferred evaluator.
+3. After the last record and the span flush, the runner polls `experiment/eval/list` every 2 seconds (`has_more` pages are read at once) and merges finished tasks (`ok`, `error`, `skipped`) into the rows. Tasks finish out of `id` order, so each poll starts from just after the last `id` below which every task is finished (requesting all statuses), not after the last `id` returned. Waiting stops when every result arrived, when `counts.pending + counts.queued` is 0, or after `wait_timeout` (120 seconds by default; 0 does not wait). Results still missing are `status = pending`, `status_reason = wait_timeout`: not evaluated in time, not a failure. The call does not keep the experiment alive on the platform, and a failed poll is not retried by the client: the next poll tries again.
+4. A platform without `experiment/eval/list` (HTTP 404 or an `err`) gets one warning; the runner stops waiting and the results stay pending.
+5. `experiment/finish` carries `"wait_seconds"` (how long the runner waited, a float) and `"unevaluated"` (results still missing). The platform keeps evaluating the remaining tasks and the experiment page fills them in.
+6. Records whose task failed have no tasks; their deferred evaluators are `skipped` with `task_error` and are not counted in `unevaluated`.
+
+Not in this version: passing marks across processes, replaying recorded tool results, and span-level or session-level platform evaluators in experiments.
