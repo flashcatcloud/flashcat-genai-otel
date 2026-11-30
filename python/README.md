@@ -62,8 +62,8 @@ bad = [r for r in results.rows if r.evaluations["exact_match"].assessment == "fa
 
 - **`run()` arguments**: `jobs` threads (default 1), `runs` repetitions per sample (1 to 20), `raise_errors` stops at
   the first task error and finishes the experiment as failed (default: record the error and go on), `sample_size` runs
-  only the first N samples for a trial run. `wait_timeout` is reserved for platform evaluators that look at the whole
-  run, which a later version adds.
+  only the first N samples for a trial run, `wait_timeout` is how long to wait at the end for deferred platform
+  evaluators (default 120 seconds, 0 does not wait).
 - **Each record is its own trace**, rooted at an experiment span. Every span your application creates inside the task
   (model calls, tools) is part of it and carries `flashcat.experiment.id` and `flashcat.dataset.item_id`, which keep it
   out of production views, metrics and online evaluation. The experiment span always records the sample input and the
@@ -74,12 +74,18 @@ bad = [r for r in results.rows if r.evaluations["exact_match"].assessment == "fa
 - **Evaluators.** Local evaluators run in your process: `True` / `False` is pass / fail, a number is a score, a string
   is a label, and a dict or `fx.EvaluationResult` can combine `value` or `label` with `assessment` (`pass` / `fail`) and
   `explanation`; `None` or other types are recorded as errors. Rename one with `@fx.evaluator("name")`.
-  `fx.RemoteEvaluator("name")` runs a platform evaluator of the application's business group on the input and output
-  (and the sample's expected output). Summary evaluators take `(inputs, outputs, expected_outputs, evaluations)` and run
-  once at the end. Evaluators are skipped for records whose task failed.
+  `fx.RemoteEvaluator("name")` uses a platform evaluator of the application's business group: one that reads only the
+  input and output (and the sample's expected output) is evaluated right away. Since 0.6.0, one that reads the run's
+  steps (tool calls, retrieved context) is deferred: the platform evaluates it once the run is stored, and `run()` waits
+  for those results at the end, up to `wait_timeout`. Results still missing then have status `pending` and
+  status_reason `wait_timeout` (not evaluated in time, not a failure; `results.unevaluated` counts them and
+  `results.wait_seconds` is how long the run waited); the platform keeps evaluating them and the experiment page fills
+  them in. Summary evaluators take `(inputs, outputs, expected_outputs, evaluations)` and run once at the end, after
+  the deferred results. Evaluators are skipped for records whose task failed.
 - **Results.** `results.rows` has, per record, `item_key`, `run_index`, `trace_id`, `span_id`, `input`, `output`,
   `expected_output`, `evaluations` (name to `EvaluationResult`), `error` and `duration_ms`; `results.summary` is the
-  platform's summary at finish. A summary with pass rates is printed to stderr. Decide the exit code in CI yourself,
+  platform's summary at finish, and `results.wait_seconds` / `results.unevaluated` describe the wait for deferred
+  evaluators. A summary with pass rates is printed to stderr. Decide the exit code in CI yourself,
   for example `sys.exit(1 if bad else 0)`.
 - **Errors.** Platform refusals (unknown or unsupported evaluator, no permission, missing token) and a disabled SDK raise
   `fx.ExperimentError` with `code` and `message` before the first record runs. Rate limits and transient platform

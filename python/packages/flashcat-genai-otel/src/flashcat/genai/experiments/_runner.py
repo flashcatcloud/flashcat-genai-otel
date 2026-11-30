@@ -26,7 +26,7 @@ from opentelemetry.util.genai.utils import gen_ai_json_dumps
 from .._processors import EXPERIMENT_ATTR, ITEM_ATTR, TRUNCATED_ATTR
 from .._semantics import INPUT_CHARS_ATTR, OUTPUT_CHARS_ATTR, _messages, experiment_scope
 from ..version import __version__
-from ._client import EVALUATE_TIMEOUT_S, Client, ExperimentError
+from ._client import DEFAULT_TIMEOUT_S, EVALUATE_TIMEOUT_S, Client, ExperimentError, retryable
 from ._dataset import Dataset, Record
 from ._evaluators import (EvaluationResult, RemoteEvaluator, error_result, exception_text, from_platform, local_name,
                           to_result)
@@ -46,6 +46,11 @@ MAX_CONFIG_BYTES = 16 * 1024
 RECORD_BATCH = 20  # Records per record/add call; the platform accepts up to record_batch_max (default 100).
 REPORT_INTERVAL_S = 2.0  # Report what is pending at least this often, so the experiment page shows progress.
 FLUSH_TIMEOUT_S = 10.0
+# Deferred platform evaluators (contract §11.7): after the last record the runner polls experiment/eval/list.
+POLL_INTERVAL_S = 2.0
+EVAL_LIST_PAGE = 500
+MAX_PAGES_PER_POLL = 1000
+TERMINAL = ("ok", "error", "skipped")
 
 
 @dataclass
@@ -71,6 +76,10 @@ class ExperimentResults:
     rows: list[Row]
     summary: dict = field(default_factory=dict)
     summary_evaluations: dict[str, EvaluationResult] = field(default_factory=dict)
+    # How long run() waited for deferred platform evaluators, and how many of their results were still missing then
+    # (status "pending", status_reason "wait_timeout"). The platform keeps evaluating those.
+    wait_seconds: float = 0.0
+    unevaluated: int = 0
 
 
 def _accepts_one_arg(fn: Callable) -> bool:
@@ -218,6 +227,7 @@ class Experiment:
         self.description = description or ""
         self._local: list[tuple[str, Callable]] = []
         self._remote: list[str] = []
+        self._deferred: set[str] = set()  # Platform evaluators the platform runs after the run is stored (create's mode).
         for ev in evaluators or ():
             if isinstance(ev, RemoteEvaluator):
                 self._remote.append(ev.name)
@@ -252,8 +262,10 @@ class Experiment:
         """Run the task on every sample (runs times each) with jobs threads and return the results.
 
         A task error marks that record as failed and the run continues; with raise_errors=True the run stops, the
-        experiment is finished as failed and the error is raised. wait_timeout is accepted for deferred platform
-        evaluators, which a later version adds; nothing waits for it yet.
+        experiment is finished as failed and the error is raised. Platform evaluators that read the run's steps are
+        deferred: the platform evaluates them once the run is stored, and run() waits for their results at the end, up
+        to wait_timeout seconds (0 does not wait). Results still missing then are status "pending" with status_reason
+        "wait_timeout" (not evaluated in time, not a failure); the platform keeps evaluating them.
         """
         for arg, v, lo in (("jobs", jobs, 1), ("runs", runs, 1)):
             if isinstance(v, bool) or not isinstance(v, int) or v < lo:
@@ -293,13 +305,16 @@ class Experiment:
             raise ExperimentError("experiment/create returned no experiment id", code="bad_response") from None
         self.url = str(dat.get("url") or "")
         self.evaluators = list(dat.get("evaluators") or [])
+        self._deferred = {str(e.get("name")) for e in self.evaluators if isinstance(e, Mapping)
+                          and e.get("kind") == "platform" and e.get("mode") == "deferred"} & set(self._remote)
         self._warn_setup(dat.get("hints") or [], diag, settings, env)
 
         try:
             rows, aborted, failed_reports = self._run_records(client, records, jobs, runs, raise_errors)
             from .. import flush  # noqa: PLC0415
 
-            flush(FLUSH_TIMEOUT_S)  # Send the spans before finishing, so the platform's summary sees most runs.
+            flush(FLUSH_TIMEOUT_S)  # Send the spans before waiting and finishing, so the platform finds the runs.
+            waited, unevaluated = self._wait_deferred(client, rows, wait_timeout)
             summary_results = self._run_summary(rows)
         except BaseException as e:  # The runner itself failed or was interrupted: close the experiment, then re-raise.
             self._finish(client, "failed", f"runner stopped: {exception_text(e, 900)}", [])
@@ -308,10 +323,11 @@ class Experiment:
         error = f"aborted on a task error: {exception_text(aborted, 900)}" if aborted is not None else ""
         fin = self._finish(client, status, error, [
             {"name": n, "value": r.value, "label": r.label, "assessment": r.assessment, "explanation": r.explanation}
-            for n, r in summary_results.items() if r.status == "ok"])
+            for n, r in summary_results.items() if r.status == "ok"], waited, unevaluated)
         self.results = ExperimentResults(experiment_id=self.id, url=self.url, rows=rows,
-                                         summary=dict(fin.get("summary") or {}), summary_evaluations=summary_results)
-        self._print_summary(rows, status, failed_reports)
+                                         summary=dict(fin.get("summary") or {}), summary_evaluations=summary_results,
+                                         wait_seconds=waited, unevaluated=unevaluated)
+        self._print_summary(rows, status, failed_reports, waited, unevaluated)
         if aborted is not None:
             raise aborted
         return self.results
@@ -322,7 +338,9 @@ class Experiment:
         if getattr(settings, "capture_content", False) is False:
             logger.warning("flashcat experiments: content capture is off (FLASHCAT_CAPTURE_CONTENT); the experiment span "
                            "keeps the sample input and the task output, but model and tool spans inside the task have no "
-                           "content. Set FLASHCAT_CAPTURE_CONTENT=span to see every step")
+                           "content. Set FLASHCAT_CAPTURE_CONTENT=span to see every step%s",
+                           "; deferred platform evaluators cannot read tool arguments and results either"
+                           if self._deferred else "")
         if env == "prod":
             logger.warning("flashcat experiments: FLASHCAT_ENVIRONMENT is prod; spans the experiment marks cannot reach "
                            "(threads started by the application without its context) would count as production traffic. "
@@ -425,6 +443,10 @@ class Experiment:
                 out[name] = error_result(exception_text(e))
         if self._remote and self._client is not None:
             for name in self._remote:
+                if name in self._deferred:
+                    # The platform evaluates it after the run is stored; _wait_deferred collects the result.
+                    out[name] = EvaluationResult(status="pending")
+                    continue
                 try:
                     dat = self._client.call("experiment/evaluate", {
                         "experiment_id": self.id, "item_key": row.item_key, "run_index": row.run_index,
@@ -436,6 +458,94 @@ class Experiment:
                     _warn_once(f"evaluate:{name}:{e.code}", "flashcat experiments: platform evaluator %s failed: %s", name, e)
                     out[name] = EvaluationResult(error=str(e)[:1024], status="error", status_reason=e.code)
         return out
+
+    def _wait_deferred(self, client: Client, rows: list[Row], timeout: float) -> tuple[float, int]:
+        """Merge deferred results into rows until all arrived or timeout seconds passed, then mark the rest pending
+        with status_reason wait_timeout. Return the seconds waited and how many results are still missing."""
+        pending: dict[tuple[str, int, str], Row] = {}
+        for row in rows:
+            if row.error:
+                continue  # Failed records have no deferred tasks; their evaluators are skipped (task_error).
+            for name in self._deferred:
+                if row.evaluations.get(name, EvaluationResult()).status == "pending":
+                    pending[(row.item_key, row.run_index, name)] = row
+        if not pending:
+            return 0.0, 0
+        start = time.monotonic()
+        if timeout > 0:
+            deadline, cursor, quick = start + timeout, 0, False
+            while True:
+                stop, platform_pending, unfinished, cursor = self._poll_deferred(client, deadline, cursor, pending)
+                if stop or not pending:
+                    break
+                if platform_pending == 0 and not unfinished:
+                    break  # The platform has nothing left for this experiment.
+                if platform_pending == 0 and not quick:
+                    quick = True  # An item finished between the page and the counts: fetch once more right away.
+                    continue
+                quick = False
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                time.sleep(min(POLL_INTERVAL_S, deadline - now))
+        waited = round(time.monotonic() - start, 1)
+        for (_, _, name), row in pending.items():
+            row.evaluations[name] = EvaluationResult(status="pending", status_reason="wait_timeout")
+        return waited, len(pending)
+
+    def _poll_deferred(self, client: Client, deadline: float, cursor: int,
+                       pending: dict[tuple[str, int, str], Row]) -> tuple[bool, int, bool, int]:
+        """Read experiment/eval/list once, from just after the last id below which every task is finished.
+
+        Tasks finish out of id order, so the next poll starts again at the first unfinished one rather than after the
+        last id returned; a filter on finished tasks would skip a task that finishes after a later one was returned.
+        Return (stop waiting, pending + queued on the platform or -1, saw an unfinished task, next cursor).
+        """
+        after, prefix, unfinished, platform_pending = cursor, cursor, False, -1
+        for _ in range(MAX_PAGES_PER_POLL):
+            timeout = min(DEFAULT_TIMEOUT_S, max(deadline - time.monotonic(), 2.0))
+            try:
+                dat = client.call("experiment/eval/list", {"experiment_id": self.id, "after_id": after,
+                                                           "limit": EVAL_LIST_PAGE, "status": ""},
+                                  timeout=timeout, retry=False) or {}
+            except ExperimentError as e:
+                if not e.code or e.code == "http_404":
+                    logger.warning("flashcat experiments: the platform does not report deferred results "
+                                   "(experiment/eval/list: %s); deferred evaluators stay pending and show up on the "
+                                   "experiment page", e)
+                    return True, platform_pending, unfinished, prefix
+                if retryable(e):
+                    _warn_once("eval_list:retry", "flashcat experiments: experiment/eval/list failed: %s; trying again "
+                               "until the wait timeout", e)
+                    return False, platform_pending, True, prefix
+                logger.warning("flashcat experiments: experiment/eval/list failed: %s; not waiting for deferred "
+                               "evaluators", e)
+                return True, platform_pending, unfinished, prefix
+            items = [it for it in (dat.get("items") or []) if isinstance(it, Mapping)]
+            for it in items:
+                try:
+                    iid = int(it.get("id") or 0)
+                except (TypeError, ValueError):
+                    iid = 0
+                if str(it.get("status") or "") in TERMINAL:
+                    try:
+                        key = (str(it.get("item_key") or ""), int(it.get("run_index") or 0), str(it.get("evaluator") or ""))
+                    except (TypeError, ValueError):
+                        key = ("", 0, "")
+                    row = pending.pop(key, None)
+                    if row is not None:
+                        row.evaluations[key[2]] = from_platform(it)
+                    if not unfinished and iid > prefix:
+                        prefix = iid
+                else:
+                    unfinished = True
+                after = max(after, iid)
+            counts = dat.get("counts")
+            if isinstance(counts, Mapping):
+                platform_pending = int(counts.get("pending") or 0) + int(counts.get("queued") or 0)
+            if not dat.get("has_more") or not items:
+                break
+        return False, platform_pending, unfinished, prefix
 
     def _run_summary(self, rows: list[Row]) -> dict[str, EvaluationResult]:
         if not self._summary:
@@ -455,25 +565,32 @@ class Experiment:
                     logger.warning("flashcat experiments: summary evaluator %s failed: %s", name, out[name].error)
         return out
 
-    def _finish(self, client: Client, status: str, error: str, summary_evaluations: list[dict]) -> dict:
+    def _finish(self, client: Client, status: str, error: str, summary_evaluations: list[dict],
+                wait_seconds: float = 0.0, unevaluated: int = 0) -> dict:
+        body: dict[str, Any] = {"experiment_id": self.id, "status": status, "error": error,
+                                "summary_evaluations": summary_evaluations}
+        if self._deferred:
+            body["wait_seconds"] = wait_seconds
+            body["unevaluated"] = unevaluated
         try:
-            return client.call("experiment/finish", {"experiment_id": self.id, "status": status, "error": error,
-                                                     "summary_evaluations": summary_evaluations}) or {}
+            return client.call("experiment/finish", body) or {}
         except ExperimentError as e:
             logger.warning("flashcat experiments: could not finish experiment %s: %s (the platform closes it after "
                            "a period without records)", self.id, e)
             return {}
 
-    def _print_summary(self, rows: list[Row], status: str, failed_reports: int) -> None:
+    def _print_summary(self, rows: list[Row], status: str, failed_reports: int, waited: float = 0.0,
+                       unevaluated: int = 0) -> None:
         try:
-            print(format_summary(self.name, self.id, self.url, rows, self._local, self._remote, status, failed_reports),
-                  file=sys.stderr)
+            print(format_summary(self.name, self.id, self.url, rows, self._local, self._remote, status, failed_reports,
+                                 deferred=self._deferred, waited=waited, unevaluated=unevaluated), file=sys.stderr)
         except Exception:  # noqa: BLE001
             pass
 
 
 def format_summary(name: str, experiment_id: Any, url: str, rows: list[Row], local: Sequence[tuple[str, Any]],
-                   remote: Sequence[str], status: str, failed_reports: int = 0) -> str:
+                   remote: Sequence[str], status: str, failed_reports: int = 0, deferred: Any = (),
+                   waited: float = 0.0, unevaluated: int = 0) -> str:
     errors = sum(1 for r in rows if r.error)
     lines = [f"Experiment {name!r} #{experiment_id} {status}: {len(rows)} record(s), {errors} task error(s)"]
     evaluated = [r for r in rows if not r.error]
@@ -482,6 +599,7 @@ def format_summary(name: str, experiment_id: Any, url: str, rows: list[Row], loc
         ok = [x for x in results if x.status in ("ok", "")]
         failed = sum(1 for x in results if x.status == "error")
         skipped = sum(1 for x in results if x.status == "skipped")
+        pending = sum(1 for x in results if x.status == "pending")
         passed = sum(1 for x in ok if x.assessment == "pass")
         judged = passed + sum(1 for x in ok if x.assessment == "fail")
         parts = []
@@ -501,7 +619,14 @@ def format_summary(name: str, experiment_id: Any, url: str, rows: list[Row], loc
         parts.append(f"errors {failed}")
         if skipped:
             parts.append(f"skipped {skipped}")
+        if pending:
+            parts.append(f"pending {pending}")
+        if ename in deferred:
+            kind = "platform, deferred"
         lines.append(f"  {ename} ({kind}): " + ", ".join(parts))
+    if deferred:
+        lines.append(f"  deferred evaluators: waited {waited:.1f}s, {unevaluated} result(s) not evaluated in time "
+                     "(the platform keeps evaluating them)")
     if failed_reports:
         lines.append(f"  {failed_reports} record(s) could not be reported to the platform")
     if url:

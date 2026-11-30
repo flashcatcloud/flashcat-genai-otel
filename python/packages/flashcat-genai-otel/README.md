@@ -119,8 +119,9 @@ genai.score("csat", value=4, session_id="order-3f9a1c2b7d")
 Since 0.5.0, `from flashcat.genai import experiments as fx` runs your application over a dataset kept on the Flashcat
 platform and reports the results: `fx.pull_dataset(...)`, `fx.experiment(name=..., task=..., dataset=..., evaluators=[...]).run(jobs=4)`.
 It needs `FLASHCAT_PLATFORM_URL` and a personal token in `FLASHCAT_USER_TOKEN`. The runner is a standard-library-only
-subpackage that the main package never imports. See the "Experiments" section of the repository's `python/README.md`
-and §11 of the contract.
+subpackage that the main package never imports. Since 0.6.0, platform evaluators that read the run's steps are
+evaluated by the platform after the run is stored, and `run()` waits for them up to `wait_timeout` (120 seconds by
+default). See the "Experiments" section of the repository's `python/README.md` and §11 of the contract.
 
 ## Versions, code location, truncation and model request headers
 

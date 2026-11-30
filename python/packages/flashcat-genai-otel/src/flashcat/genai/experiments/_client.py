@@ -53,6 +53,11 @@ def _env(name: str) -> str | None:
     return v.strip() if v and v.strip() else None
 
 
+def retryable(e: ExperimentError) -> bool:
+    """Whether call() would retry this error: rate limits, platform errors, network errors and HTTP 5xx."""
+    return e.code in RETRY_CODES or e.code == "network_error" or e.code.startswith("http_5")
+
+
 class _Retryable(Exception):
     def __init__(self, error: ExperimentError) -> None:
         super().__init__(str(error))
@@ -82,14 +87,15 @@ class Client:
             raise ExperimentError(f"{ENV_PLATFORM_URL} must be a full http(s) URL")
         return cls(url, _env(ENV_USER_TOKEN) or "", _env(ENV_USER_TOKEN_HEADER) or TOKEN_HEADER)
 
-    def call(self, path: str, body: dict, timeout: float = DEFAULT_TIMEOUT_S) -> Any:
-        """POST body to path and return dat. Retries per BACKOFF_S; raises ExperimentError."""
+    def call(self, path: str, body: dict, timeout: float = DEFAULT_TIMEOUT_S, retry: bool = True) -> Any:
+        """POST body to path and return dat. Retries per BACKOFF_S (retry=False fails at once, for callers that poll
+        anyway); raises ExperimentError."""
         attempt = 0
         while True:
             try:
                 return self._once(path, body, timeout)
             except _Retryable as e:
-                if attempt >= len(BACKOFF_S):
+                if not retry or attempt >= len(BACKOFF_S):
                     raise e.error from None
                 self._sleep(BACKOFF_S[attempt])
                 attempt += 1

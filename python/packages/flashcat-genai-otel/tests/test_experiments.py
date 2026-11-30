@@ -1,5 +1,6 @@
 """Experiment runner and experiment marks (contract §11): protocol against a fake platform, marks under concurrency,
-task errors, content on the experiment span, datasets, return value mapping and the HTTP retry rules."""
+task errors, content on the experiment span, datasets, return value mapping, the HTTP retry rules and deferred
+platform evaluators."""
 
 from __future__ import annotations
 
@@ -13,6 +14,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+
+from flashcat.genai.version import __version__
 
 PREFIX = "/api/n9e-plus/agentobs/"
 TOKEN = "fct_test_token_value"
@@ -33,6 +36,16 @@ class FakePlatform:
         self.page_cap = 1000
         self.queued: dict[str, list] = {}
         self.hints: list[str] = []
+        self.deferred: set[str] = set()  # Platform evaluators that come back with mode deferred.
+        self.tasks: list[dict] = []  # Deferred tasks created by record/add.
+        self.eval_list_calls = 0
+        self.on_eval_list = None  # Called with (platform, n) before the n-th eval/list answer.
+        self.eval_list_status = 0  # Non-zero: eval/list answers with this HTTP status.
+
+    def finish_tasks(self, status: str, *ids: int) -> None:
+        for t in self.tasks:
+            if t["id"] in ids:
+                t["status"] = status
 
     def queue(self, path: str, payload=None, status: int = 200, error: dict | None = None, err: str = "") -> None:
         if error is not None:
@@ -69,7 +82,8 @@ class FakePlatform:
         if path == "experiment/create":
             evs = [{"name": e["name"], "kind": e["kind"], "evaluator_id": 7 if e["kind"] == "platform" else 0,
                     "version": 3 if e["kind"] == "platform" else 0,
-                    "mode": "sync" if e["kind"] == "platform" else "local", "data_type": ""} for e in body["evaluators"]]
+                    "mode": ("deferred" if e["name"] in self.deferred else "sync") if e["kind"] == "platform" else "local",
+                    "data_type": ""} for e in body["evaluators"]]
             return 200, {"dat": {"experiment": {"id": 12, "status": "running", "app": body["app"]}, "url": URL,
                                  "evaluators": evs, "hints": self.hints}, "err": ""}
         if path == "experiment/evaluate":
@@ -78,9 +92,34 @@ class FakePlatform:
                                            "assessment": "pass", "explanation": "on topic", "status": "ok",
                                            "status_reason": "", "score_id": "s1"}}, "err": ""}
         if path == "experiment/record/add":
+            for r in body["records"]:
+                if r["status"] == "ok":
+                    for n in sorted(self.deferred):
+                        self.tasks.append({"id": len(self.tasks) + 1, "item_key": r["item_key"], "run_index": r["run_index"],
+                                           "evaluator": n, "status": "pending"})
             return 200, {"dat": {"accepted": len(body["records"]), "duplicates": 0, "rejected": [],
                                  "scores_accepted": sum(len(r["evaluations"]) for r in body["records"]),
                                  "scores_rejected": []}, "err": ""}
+        if path == "experiment/eval/list":
+            self.eval_list_calls += 1
+            if self.on_eval_list:
+                self.on_eval_list(self, self.eval_list_calls)
+            if self.eval_list_status:
+                return self.eval_list_status, {"dat": None, "err": "not found"}
+            counts = {k: sum(1 for t in self.tasks if t["status"] == k) for k in ("pending", "queued", "ok", "error", "skipped")}
+            rows = [t for t in self.tasks if t["id"] > body["after_id"]
+                    and (body["status"] != "done" or t["status"] in ("ok", "error", "skipped"))]
+            items = []
+            for t in rows[:body["limit"]]:
+                item = {**t, "trace_id": "", "evaluator_id": 9, "version": 2, "status_reason": "", "data_type": "",
+                        "value": None, "label": "", "assessment": "", "explanation": "", "score_id": "", "done_at": 0}
+                if t["status"] == "ok":
+                    item.update(data_type="boolean", value=1, label="true", assessment="pass", explanation="right tool")
+                if t["status"] == "skipped":
+                    item["status_reason"] = "experiment_only_span"
+                items.append(item)
+            return 200, {"dat": {"items": items, "counts": counts, "has_more": len(rows) > body["limit"],
+                                 "server_time": 1764400035}, "err": ""}
         if path == "experiment/finish":
             return 200, {"dat": {"experiment": {"id": 12, "status": body["status"]},
                                  "summary": {"computed_at": 1, "final": False, "records": {"total": 6}}}, "err": ""}
@@ -219,7 +258,7 @@ print("RESULT:" + json.dumps({"rows": rows(res), "url": exp.url, "id": exp.id, "
     code_ref = create.pop("code_ref")
     assert isinstance(code_ref, str)
     assert create == {"app": "order-ops-agent", "env": "exp-test", "dataset_id": 3, "dataset_version": 3,
-                      "name": "retry-fix", "description": "", "config": {"prompt": "v2"}, "sdk": "python/0.5.0",
+                      "name": "retry-fix", "description": "", "config": {"prompt": "v2"}, "sdk": f"python/{__version__}",
                       "runs": 2, "items": 3,
                       "evaluators": [{"name": "exact_match", "kind": "local"}, {"name": "answer_relevance", "kind": "platform"}]}
 
@@ -260,6 +299,7 @@ print("RESULT:" + json.dumps({"rows": rows(res), "url": exp.url, "id": exp.id, "
                                      "assessment": "pass" if passed else "fail", "explanation": "", "error": ""}]
         assert r["evals"]["answer_relevance"]["label"] == "relevant" and r["evals"]["answer_relevance"]["status"] == "ok"
 
+    # No deferred evaluator: the finish body has no wait_seconds and unevaluated.
     assert platform.bodies("experiment/finish") == [{"experiment_id": 12, "status": "finished", "error": "",
                                                      "summary_evaluations": [{"name": "overall", "value": 0.5, "label": "",
                                                                               "assessment": "", "explanation": ""}]}]
@@ -268,7 +308,7 @@ print("RESULT:" + json.dumps({"rows": rows(res), "url": exp.url, "id": exp.id, "
     assert "content capture is off" in err
     assert "exact_match (local): pass 4/6 (66.7%), errors 0" in err
     assert "answer_relevance (platform): pass 6/6 (100.0%)" in err and URL in err
-    assert TOKEN not in err
+    assert TOKEN not in err and "deferred" not in err and "experiment/eval/list" not in platform.paths()
 
 
 # ---------------------------------------------------------------------------
@@ -873,3 +913,129 @@ def test_async_task_and_evaluator_are_awaited():
 
     assert _resolve(coro()) == 5 and _resolve(3) == 3
     assert _accepts_one_arg(lambda x: x) and not _accepts_one_arg(lambda x, c: x) and not _accepts_one_arg(lambda *a: a)
+
+
+# ---------------------------------------------------------------------------
+# Deferred platform evaluators: no evaluate call, results from experiment/eval/list after the last record
+# ---------------------------------------------------------------------------
+
+DEFERRED_HEAD = HEAD + rows_out() + """
+_runner.POLL_INTERVAL_S = 0.01
+ds = fx.pull_dataset("order-regression")
+"""
+
+
+def test_deferred_evaluators_are_polled_not_evaluated(platform):
+    platform.deferred = {"tool_selection"}
+    platform.items += [{"item_key": "it_000000000004", "input": {"question": "q4"}},
+                       {"item_key": "it_000000000005", "input": {"question": "q5"}}]
+
+    # Tasks 1 to 4 belong to q1, q2, q4, q5 (q3 fails, so it has none). n is the n-th eval/list request.
+    def progress(fp, n):
+        if n == 1:  # First poll: 1 and 3 finish; the cursor can move past 1 only.
+            fp.finish_tasks("ok", 1, 3)
+        elif n == 3:  # Second poll: 4 finishes, 2 is still running.
+            fp.finish_tasks("skipped", 4)
+        elif n == 5:  # Third poll: 2 finishes last although its id is low.
+            fp.finish_tasks("ok", 2)
+
+    platform.on_eval_list = progress
+    out, err = run_py(DEFERRED_HEAD + """
+_runner.EVAL_LIST_PAGE = 2
+seen = []
+def overall(inputs, outputs, expected_outputs, evaluations):
+    seen.extend(r.status for r in evaluations["tool_selection"])
+    return True
+def task(input_data, config):
+    if input_data["question"] == "q3":
+        raise ValueError("boom")
+    return "ok"
+def exact_match(i, o, e):
+    return o == e
+res = fx.experiment(name="deferred", task=task, dataset=ds, summary_evaluators=[overall],
+                    evaluators=[exact_match, fx.RemoteEvaluator("answer_relevance"), fx.RemoteEvaluator("tool_selection")]).run()
+print("RESULT:" + json.dumps({"rows": rows(res), "seen": seen, "wait": res.wait_seconds, "unevaluated": res.unevaluated}))
+""", env_for(platform))
+    evals = platform.bodies("experiment/evaluate")
+    assert len(evals) == 4 and {b["evaluator"] for b in evals} == {"answer_relevance"}
+    lists = platform.bodies("experiment/eval/list")
+    assert all(b["experiment_id"] == 12 and b["limit"] == 2 and b["status"] == "" for b in lists)
+    assert [b["after_id"] for b in lists] == [0, 2, 1, 3, 1, 3]
+    assert platform.paths()[-2:] == ["experiment/eval/list", "experiment/finish"]
+    got = {r["item_key"]: r["evals"]["tool_selection"] for r in out["rows"]}
+    for key in ("it_000000000001", "it_000000000002", "it_000000000004"):
+        assert got[key] == {"assessment": "pass", "status": "ok", "status_reason": "", "label": "true", "value": 1,
+                            "data_type": "boolean", "error": ""}
+    assert got["it_000000000003"]["status"] == "skipped" and got["it_000000000003"]["status_reason"] == "task_error"
+    assert got["it_000000000005"]["status"] == "skipped" and got["it_000000000005"]["status_reason"] == "experiment_only_span"
+    assert out["seen"] == ["ok", "ok", "skipped", "ok", "skipped"]  # Summary evaluators see the deferred results.
+    fin = platform.bodies("experiment/finish")[0]
+    assert fin["unevaluated"] == 0 and isinstance(fin["wait_seconds"], (int, float)) and fin["wait_seconds"] >= 0
+    assert out["unevaluated"] == 0
+    assert "tool_selection (platform, deferred): pass 3/3 (100.0%), errors 0, skipped 1" in err
+    assert "deferred evaluators: waited" in err and "0 result(s) not evaluated in time" in err
+
+
+def test_deferred_wait_timeout_leaves_pending(platform):
+    platform.deferred = {"tool_selection"}
+    out, err = run_py(DEFERRED_HEAD + """
+_runner.POLL_INTERVAL_S = 0.02
+import time
+t0 = time.monotonic()
+res = fx.experiment(name="slow", task=lambda i, c: "x", dataset=ds, evaluators=[fx.RemoteEvaluator("tool_selection")]).run(wait_timeout=0.15)
+print("RESULT:" + json.dumps({"rows": rows(res), "took": time.monotonic() - t0, "wait": res.wait_seconds,
+                              "unevaluated": res.unevaluated}))
+""", env_for(platform))
+    assert out["took"] >= 0.15 and len(platform.bodies("experiment/eval/list")) >= 3
+    for r in out["rows"]:
+        e = r["evals"]["tool_selection"]
+        assert (e["status"], e["status_reason"], e["error"]) == ("pending", "wait_timeout", "")
+    fin = platform.bodies("experiment/finish")[0]
+    assert out["unevaluated"] == 3 and fin["unevaluated"] == 3 and fin["wait_seconds"] >= 0.1 and fin["status"] == "finished"
+    assert "no results, errors 0, pending 3" in err and "3 result(s) not evaluated in time" in err
+
+
+def test_deferred_zero_wait_timeout_does_not_poll(platform):
+    platform.deferred = {"tool_selection"}
+    out, _ = run_py(DEFERRED_HEAD + """
+res = fx.experiment(name="nowait", task=lambda i, c: "x", dataset=ds, evaluators=[fx.RemoteEvaluator("tool_selection")]).run(wait_timeout=0)
+print("RESULT:" + json.dumps({"unevaluated": res.unevaluated}))
+""", env_for(platform))
+    assert "experiment/eval/list" not in platform.paths()
+    assert out["unevaluated"] == 3 and platform.bodies("experiment/finish")[0]["unevaluated"] == 3
+
+
+def test_deferred_on_a_platform_without_eval_list(platform):
+    platform.deferred = {"tool_selection"}
+    platform.eval_list_status = 404
+    out, err = run_py(DEFERRED_HEAD + """
+import time
+t0 = time.monotonic()
+res = fx.experiment(name="old", task=lambda i, c: "x", dataset=ds, evaluators=[fx.RemoteEvaluator("tool_selection")]).run(wait_timeout=30)
+print("RESULT:" + json.dumps({"rows": rows(res), "took": time.monotonic() - t0, "unevaluated": res.unevaluated}))
+""", env_for(platform))
+    assert out["took"] < 10 and len(platform.bodies("experiment/eval/list")) == 1
+    assert out["unevaluated"] == 3 and out["rows"][0]["evals"]["tool_selection"]["status"] == "pending"
+    assert "does not report deferred results" in err
+
+
+def test_deferred_polling_survives_transient_errors(platform):
+    platform.deferred = {"tool_selection"}
+    platform.queue("experiment/eval/list", status=503, payload=None)
+    platform.queue("experiment/eval/list", error={"code": "too_many_requests", "message": "slow down"})
+    platform.on_eval_list = lambda fp, n: fp.finish_tasks("ok", 1, 2, 3)
+    out, _ = run_py(DEFERRED_HEAD + """
+res = fx.experiment(name="flaky", task=lambda i, c: "x", dataset=ds, evaluators=[fx.RemoteEvaluator("tool_selection")]).run(wait_timeout=10)
+print("RESULT:" + json.dumps({"rows": rows(res), "unevaluated": res.unevaluated}))
+""", env_for(platform))
+    assert len(platform.bodies("experiment/eval/list")) == 3 and out["unevaluated"] == 0
+    assert all(r["evals"]["tool_selection"]["status"] == "ok" for r in out["rows"])
+
+
+def test_from_platform_keeps_pending():
+    from flashcat.genai.experiments._evaluators import from_platform
+
+    r = from_platform({"status": "pending"})
+    assert (r.status, r.error) == ("pending", "")
+    r = from_platform({"status": "error", "status_reason": "run_not_found"})
+    assert (r.status, r.error, r.status_reason) == ("error", "run_not_found", "run_not_found")

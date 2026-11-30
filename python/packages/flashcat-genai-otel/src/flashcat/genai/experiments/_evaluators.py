@@ -19,7 +19,8 @@ class EvaluationResult:
 
     A local evaluator can return one of these (or a dict with the same keys) to give an assessment together with a
     value or label and an explanation. status and status_reason come from platform evaluators ("ok", "skipped",
-    "error"); local results are "ok" or "error".
+    "error"); local results are "ok" or "error". "pending" marks a deferred platform evaluator whose result has not
+    arrived (status_reason "wait_timeout" once the run stopped waiting): not evaluated in time, not a failure.
     """
 
     assessment: str = ""
@@ -145,7 +146,8 @@ def _from_fields(f: Mapping[str, Any]) -> EvaluationResult:
 
 
 def from_platform(score: Mapping[str, Any]) -> EvaluationResult:
-    """Map the score returned by experiment/evaluate."""
+    """Map a platform result: the score returned by experiment/evaluate, or an item of experiment/eval/list. The
+    status is kept as given (ok, error, skipped, pending); a boolean value stays a bool."""
     status = str(score.get("status") or "ok")
     reason = str(score.get("status_reason") or "")
     return EvaluationResult(
