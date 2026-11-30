@@ -220,7 +220,7 @@ func TestProtocolOrderAndFields(t *testing.T) {
 	if len(fin) != 1 {
 		t.Fatalf("finish calls: %d", len(fin))
 	}
-	// No deferred evaluator: the step 8 finish body, without wait_seconds and unevaluated.
+	// No deferred evaluator: the finish body has no wait_seconds and unevaluated.
 	jsonEq(t, fin[0], `{"experiment_id": 12, "status": "finished", "error": "",
 		"summary_evaluations": [{"name": "overall", "value": 0.5, "label": "", "assessment": "", "explanation": ""}]}`)
 	if res.URL != testURL || exp.URL() != testURL || res.ExperimentID != 12 || exp.ID() != 12 {
