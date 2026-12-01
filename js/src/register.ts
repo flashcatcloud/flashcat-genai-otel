@@ -38,3 +38,29 @@ for (const [lib, specifier] of isMainThread ? ESM_MANUAL : []) {
     log.warn(`${lib} 的 ESM 补丁没有打上（OpenInference manuallyInstrument）：${(e as Error)?.message}`);
   }
 }
+
+/**
+ * Bundled upstream openai-agents instrumentation patches ESM imports through the import-in-the-middle 3.x hook above.
+ * OpenInference packages pull @opentelemetry/instrumentation 0.46 and import-in-the-middle 1.7 into the app's top-level node_modules.
+ * npm can then give the upstream package its own nested import-in-the-middle 3.x copy, whose hooks the registered loader never calls.
+ * ESM imports of @openai/agents then stay unpatched and no agent spans appear (verified Dec 1, 2026 with @openai/agents 0.23,
+ * openai 7.66, and @arizeai/openinference-instrumentation-openai 4.4.5). When the hook missed the module, import it and run the
+ * instrumentation's own patch. Pass a plain copy of the namespace, because the patch also wraps top-level functions and namespace
+ * properties are read-only. Classes and prototypes are shared, so the wrapped Runner.run and model methods reach the app.
+ */
+if (isMainThread) {
+  const rec = state().instances['openai-agents'];
+  if (rec?.source === 'upstream' && typeof rec.inst?.getModuleDefinitions === 'function') {
+    const specifier = '@openai/agents';
+    try {
+      const mod: any = await import(specifier);
+      if (!mod?.Runner?.prototype?.run?.__wrapped) {
+        for (const def of rec.inst.getModuleDefinitions()) {
+          if (def?.name === '@openai/agents' && typeof def.patch === 'function') def.patch({ ...mod });
+        }
+      }
+    } catch (e) {
+      log.warn(`openai-agents 的 ESM 补丁没有打上：${(e as Error)?.message}`);
+    }
+  }
+}

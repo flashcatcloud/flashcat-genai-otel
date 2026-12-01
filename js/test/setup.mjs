@@ -37,6 +37,23 @@ export const APPS = {
   },
   // OpenAI 7 without OpenInference reports instrumentation_not_installed.
   o7bare: { 'openai': '7.55.0' },
+  // @langchain/openai calls openai 7 under LangChain instrumentation: each model call keeps one span (langchain-extras.ts).
+  lcoai: {
+    'openai': '7.55.0',
+    '@arizeai/openinference-instrumentation-openai': '4.4.5',
+    '@langchain/core': '1.5.1',
+    '@langchain/openai': '1.8.5',
+    '@arizeai/openinference-instrumentation-langchain': '4.2.0',
+  },
+  // @openai/agents depends on openai 7, whose model spans come from OpenInference. They nest under invoke_agent (agents-extras.ts).
+  agents7: {
+    '@openai/agents': '0.23.0',
+    'openai': '7.66.0',
+    '@arizeai/openinference-instrumentation-openai': '4.4.5',
+    'zod': '4.6.7',
+  },
+  // LangChain with openai 7 but no OpenInference openai instrumentation changes the install hint.
+  lcbare: { 'openai': '7.55.0', '@langchain/core': '1.5.1', '@arizeai/openinference-instrumentation-langchain': '4.2.0' },
   // Anthropic versions below 0.134 use upstream instrumentation-anthropic.
   anth: { '@anthropic-ai/sdk': '0.133.0' },
   // Bedrock uses upstream instrumentation-aws-sdk, an optional peer.

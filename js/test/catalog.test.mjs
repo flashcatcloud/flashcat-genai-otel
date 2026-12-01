@@ -274,6 +274,43 @@ console.log('RESULT:' + JSON.stringify({ out: r.finalOutput, d: otel.diagnostics
     assert.equal(ag.attrs['gen_ai.conversation.id'], 'c-ag');
   }));
 
+// Upstream never activates the agent span's context, so model spans used to start new traces. agents-extras.ts puts them under invoke_agent.
+for (const [label, api, ext] of [
+  ['Responses, ESM via --import', 'responses', 'mjs'],
+  ['streamed Chat Completions, CommonJS', 'chat_completions', 'cjs'],
+]) {
+  test(`OpenAI Agents model calls are children of invoke_agent without an outer span (${label})`, () =>
+    withCollector(async (c, env) => {
+      const stream = api === 'chat_completions';
+      const body = `
+  setOpenAIAPI('${api}');
+  const agent = new Agent({ name: 'kefu', instructions: '你是客服', model: 'gpt-4o' });
+  const r = await run(agent, '我的订单到哪了'${stream ? ', { stream: true }' : ''});
+  ${stream ? 'for await (const _ of r) {}\n  await r.completed;' : ''}
+  await otel.flush();
+  console.log('RESULT:' + JSON.stringify({ out: r.finalOutput }));`;
+      const block = `globalThis.fetch = ((f) => (u, o) => (String(u?.url ?? u).startsWith('http://127.0.0.1') ? f(u, o) : Promise.resolve(new Response('{}'))))(globalThis.fetch);`;
+      const code =
+        ext === 'mjs'
+          ? `${block}\nconst otel = await import('@flashcat/genai-otel');\nconst { Agent, run, setOpenAIAPI } = await import('@openai/agents');\n${body}`
+          : `${block}\nconst otel = require('@flashcat/genai-otel');\notel.init({ serviceName: 'x', metrics: false });\nconst { Agent, run, setOpenAIAPI } = require('@openai/agents');\n(async () => {${body}\n})();`;
+      const { result } = await runScript('agents7', code, {
+        ext,
+        nodeArgs: ext === 'mjs' ? ['--import', '@flashcat/genai-otel/register'] : [],
+        env: { ...env, OTEL_SERVICE_NAME: 'x', OPENAI_BASE_URL: openai.url, OPENAI_API_KEY: 'sk-test', OPENAI_AGENTS_DISABLE_TRACING: '0' },
+      });
+      assert.ok(result.out, 'The run produces output');
+      const spans = c.spans();
+      const names = spans.map((s) => s.scope + ':' + s.name).join(',');
+      const ag = spans.find((s) => s.name === 'invoke_agent kefu');
+      const models = spans.filter((s) => s.scope.includes('openinference-instrumentation-openai'));
+      assert.ok(ag, names);
+      assert.equal(models.length, 1, names);
+      assert.equal(models[0].traceId, ag.traceId);
+      assert.equal(models[0].parent, ag.spanId);
+    }));
+}
+
 for (const content of [false, 'span']) {
   test(`AI SDK 7 registers a native OpenTelemetry integration: ${content === false ? 'capture off forces recordInputs and recordOutputs to false' : 'capture on records and masks content'}`, () =>
     withCollector(async (c, env) => {
@@ -340,6 +377,51 @@ const { FakeListChatModel } = require('@langchain/core/utils/testing');
     assert.equal(lc.parent, ag.spanId);
     assert.equal(lc.attrs['gen_ai.conversation.id'], 'c-lc');
   }));
+
+// @langchain/openai calls openai 7 underneath. Without langchain-extras.ts the same call also gets an OpenInference openai span.
+for (const mode of ['esm', 'cjs']) {
+  test(`LangChain and openai instrumentation record a @langchain/openai call once and still record direct openai calls (${mode === 'esm' ? 'ESM via --import' : 'CommonJS'})`, () =>
+    withCollector(async (c, env) => {
+      const body = `
+  const model = new ChatOpenAI({ model: 'gpt-4o', apiKey: 'sk-test', maxRetries: 0, configuration: { baseURL: process.env.OPENAI_BASE_URL } });
+  const client = new OpenAI({ apiKey: 'sk-test', maxRetries: 0, baseURL: process.env.OPENAI_BASE_URL });
+  const out = (await model.invoke('我的订单到哪了')).content;
+  await client.chat.completions.create({ model: 'gpt-4o', messages: [{ role: 'user', content: '直接调用' }] });
+  await otel.flush();
+  console.log('RESULT:' + JSON.stringify({ out, d: otel.diagnostics() }));`;
+      const code =
+        mode === 'esm'
+          ? `import * as otel from '@flashcat/genai-otel';\nimport OpenAI from 'openai';\nimport { ChatOpenAI } from '@langchain/openai';\n${body}`
+          : `const otel = require('@flashcat/genai-otel');\notel.init({ serviceName: 'x', metrics: false });\nconst { OpenAI } = require('openai');\nconst { ChatOpenAI } = require('@langchain/openai');\n(async () => {${body}\n})();`;
+      const { result } = await runScript('lcoai', code, {
+        ext: mode === 'esm' ? 'mjs' : 'cjs',
+        nodeArgs: mode === 'esm' ? ['--import', '@flashcat/genai-otel/register'] : [],
+        env: { ...env, OTEL_SERVICE_NAME: 'x', OPENAI_BASE_URL: openai.url },
+      });
+      assert.equal(result.out, '您的订单已发货');
+      assert.equal(inst(result.d, 'langchain').status, 'installed');
+      assert.equal(inst(result.d, 'openai').status, 'installed');
+      const spans = c.spans();
+      const names = spans.map((s) => s.scope + ':' + s.name).join(',');
+      const lc = spans.filter((s) => s.scope.includes('openinference-instrumentation-langchain') && s.attrs['openinference.span.kind'] === 'LLM');
+      const oai = spans.filter((s) => s.scope.includes('openinference-instrumentation-openai'));
+      // Without the dedupe there would be two OpenInference openai spans: the LangChain call and the direct call.
+      assert.equal(lc.length, 1, names);
+      assert.equal(oai.length, 1, names);
+    }));
+}
+
+test('With LangChain instrumentation, the openai 7 install hint says LangChain calls are already recorded', async () => {
+  const { result } = await runScript(
+    'lcbare',
+    `import * as otel from '@flashcat/genai-otel';\nconsole.log('RESULT:' + JSON.stringify(otel.init({ serviceName: 'x', exporter: 'none', metrics: false })));`,
+  );
+  assert.equal(inst(result, 'langchain').status, 'installed');
+  assert.equal(inst(result, 'openai').status, 'instrumentation_not_installed');
+  assert.deepEqual(result.problems, [
+    '检测到 openai 7.55.0，但没装对应的插桩包：经 LangChain 发起的模型调用已由 LangChain 插桩记录，应用直接调用 openai 的部分不会产生 span；需要时执行 npm install @arizeai/openinference-instrumentation-openai，LangChain 的调用不会因此重复计数',
+  ]);
+});
 
 test('A foreign shimmer wrapper reports skipped_conflict by default, and prefer=flashcat installs instrumentation anyway', async () => {
   const pre = `

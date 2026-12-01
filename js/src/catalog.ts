@@ -46,6 +46,8 @@
 
 import { augmentOpenInferenceOpenAI, augmentUpstreamOpenAI } from './openai-extras';
 import { augmentUpstreamAnthropic } from './anthropic-extras';
+import { augmentOpenAIAgents } from './agents-extras';
+import { augmentLangChain } from './langchain-extras';
 import { GoogleGenAIInstrumentation } from './google-genai';
 import { McpClientInstrumentation } from './mcp';
 
@@ -169,6 +171,8 @@ export const CATALOG: Entry[] = [
           className: 'OpenAIAgentsInstrumentation',
           bundled: true,
           config: upstreamContent,
+          // Upstream never activates the agent span's context, so model spans would start new traces. See agents-extras.ts.
+          augment: augmentOpenAIAgents,
         };
       }
       return { source: 'upstream', kind: 'skip', supported: '>=0.14.0 <1' };
@@ -189,6 +193,8 @@ export const CATALOG: Entry[] = [
         className: 'LangChainInstrumentation',
         bundled: false,
         config: () => ({}),
+        // @langchain/openai calls the openai SDK, which openai instrumentation would record a second time. See langchain-extras.ts.
+        augment: augmentLangChain,
       };
     },
     probes: [{ specifier: '@langchain/core/callbacks/manager', path: ['CallbackManager', '_configureSync'] }],

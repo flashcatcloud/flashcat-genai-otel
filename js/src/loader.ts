@@ -270,11 +270,16 @@ const MODEL_SDKS = new Set(['openai', 'anthropic', 'google-genai']);
  */
 export function silentGapProblems(items: InstrumentationItem[]): string[] {
   const out: string[] = [];
+  // LangChain instrumentation already records model calls made through @langchain/openai, and langchain-extras.ts keeps
+  // openai instrumentation from recording them again, so only direct openai calls depend on the missing package.
+  const langchainOn = items.some((i) => i.lib === 'langchain' && (i.status === 'installed' || i.status === 'loaded_before_init'));
   for (const item of items) {
     const target = CATALOG.find((e) => e.lib === item.lib)?.target ?? item.lib;
     const lib = `${target} ${item.lib_version ?? ''}`.trim();
     let p: string | undefined;
-    if (item.status === 'instrumentation_not_installed') {
+    if (item.status === 'instrumentation_not_installed' && item.lib === 'openai' && langchainOn) {
+      p = `检测到 ${lib}，但没装对应的插桩包：经 LangChain 发起的模型调用已由 LangChain 插桩记录，应用直接调用 openai 的部分不会产生 span；需要时执行 ${item.hint ?? '安装对应的插桩包'}，LangChain 的调用不会因此重复计数`;
+    } else if (item.status === 'instrumentation_not_installed') {
       p = `检测到 ${lib}，但没装对应的插桩包，这部分调用不会产生 span；请执行 ${item.hint ?? '安装对应的插桩包'}`;
     } else if (item.status === 'skipped_version' && MODEL_SDKS.has(item.lib)) {
       p = `检测到 ${lib}，不在插桩支持的版本范围（${item.supported ?? '见 README'}）内，模型调用不会产生 span`;
