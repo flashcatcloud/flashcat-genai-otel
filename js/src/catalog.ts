@@ -67,7 +67,7 @@ export interface Choice {
   /** Constructor options. */
   config?: (contentEnabled: boolean) => Record<string, unknown>;
   /** Optional post-construction setup, such as adding cache tokens and TTFT to upstream OpenAI spans. Failures are ignored. */
-  augment?: (inst: any) => unknown;
+  augment?: (inst: any, loaded?: boolean, mod?: any) => unknown;
   /** Built-in instrumentation (source=flashcat). Instantiate directly and resolve the target library from bases. */
   create?: (contentEnabled: boolean, bases: string[]) => any;
 }

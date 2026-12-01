@@ -207,11 +207,11 @@ export function load(opts: LoadOptions): InstrumentationItem[] {
         continue;
       }
       let inst: any;
+      let mod: any;
       if (choice.create) {
         // Constructing built-in instrumentation enables it with a tracer from the global provider.
         inst = choice.create(opts.contentEnabled, bases);
       } else {
-        let mod: any;
         try {
           mod = loadOptional(choice.pkg!, bases, !!choice.bundled);
         } catch (e) {
@@ -241,7 +241,7 @@ export function load(opts: LoadOptions): InstrumentationItem[] {
       if (typeof inst.isEnabled === 'function' && !inst.isEnabled()) inst.enable();
       if (choice.augment) {
         try {
-          choice.augment(inst);
+          choice.augment(inst, loaded, mod);
         } catch {
           // Continue using the base instrumentation if augmentation fails.
         }
@@ -272,7 +272,7 @@ export function silentGapProblems(items: InstrumentationItem[]): string[] {
   const out: string[] = [];
   // LangChain instrumentation already records model calls made through @langchain/openai, and langchain-extras.ts keeps
   // openai instrumentation from recording them again, so only direct openai calls depend on the missing package.
-  const langchainOn = items.some((i) => i.lib === 'langchain' && (i.status === 'installed' || i.status === 'loaded_before_init'));
+  const langchainOn = items.some((i) => i.lib === 'langchain' && i.status === 'installed');
   for (const item of items) {
     const target = CATALOG.find((e) => e.lib === item.lib)?.target ?? item.lib;
     const lib = `${target} ${item.lib_version ?? ''}`.trim();

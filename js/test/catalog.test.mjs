@@ -423,6 +423,82 @@ test('With LangChain instrumentation, the openai 7 install hint says LangChain c
   ]);
 });
 
+test('When @langchain/core is loaded before init, dedupe follows actual patch state and openai 7 keeps the standard missing-package problem', () =>
+  withCollector(async (c, env) => {
+    // 1. Pre-load the @langchain/core entry points used by @langchain/openai so callbacks/manager is never re-required after init:
+    // OpenInference cannot patch CallbackManager, so dedupe must NOT suppress the fallback openai span.
+    const unpatchedCode = `
+for (const m of [
+  '@langchain/core/language_models/chat_models',
+  '@langchain/core/language_models/llms',
+  '@langchain/core/runnables',
+  '@langchain/core/output_parsers',
+  '@langchain/core/tools',
+  '@langchain/core/embeddings',
+]) require(m);
+const otel = require('@flashcat/genai-otel');
+otel.init({ serviceName: 'x', metrics: false });
+const { ChatOpenAI } = require('@langchain/openai');
+(async () => {
+  const model = new ChatOpenAI({ model: 'gpt-4o', apiKey: 'sk-test', maxRetries: 0, configuration: { baseURL: process.env.OPENAI_BASE_URL } });
+  const out = (await model.invoke('我的订单到哪了')).content;
+  await otel.flush();
+  console.log('RESULT:' + JSON.stringify({ out, d: otel.diagnostics() }));
+})();`;
+    const { result } = await runScript('lcoai', unpatchedCode, {
+      ext: 'cjs',
+      env: { ...env, OPENAI_BASE_URL: openai.url },
+    });
+    assert.equal(result.out, '您的订单已发货');
+    assert.equal(inst(result.d, 'langchain').status, 'loaded_before_init');
+    assert.equal(inst(result.d, 'openai').status, 'installed');
+    const spans1 = c.spans();
+    const names1 = spans1.map((s) => s.scope + ':' + s.name).join(',');
+    const lc1 = spans1.filter((s) => s.scope.includes('openinference-instrumentation-langchain') && s.attrs['openinference.span.kind'] === 'LLM');
+    const oai1 = spans1.filter((s) => s.scope.includes('openinference-instrumentation-openai'));
+    assert.equal(lc1.length, 0, names1);
+    assert.equal(oai1.length, 1, names1);
+
+    // 2. When only callbacks/manager was pre-loaded, requiring @langchain/openai later still triggers require-in-the-middle
+    // via @langchain/core/language_models/chat_models. Since LangChain did patch, dedupe still prevents double counting.
+    const countBefore = c.spans().length;
+    const patchedLaterCode = `
+require('@langchain/core/callbacks/manager');
+const otel = require('@flashcat/genai-otel');
+otel.init({ serviceName: 'x', metrics: false });
+const { ChatOpenAI } = require('@langchain/openai');
+(async () => {
+  const model = new ChatOpenAI({ model: 'gpt-4o', apiKey: 'sk-test', maxRetries: 0, configuration: { baseURL: process.env.OPENAI_BASE_URL } });
+  const out = (await model.invoke('我的订单到哪了')).content;
+  await otel.flush();
+  console.log('RESULT:' + JSON.stringify({ out, d: otel.diagnostics() }));
+})();`;
+    const { result: res2 } = await runScript('lcoai', patchedLaterCode, {
+      ext: 'cjs',
+      env: { ...env, OPENAI_BASE_URL: openai.url },
+    });
+    assert.equal(res2.out, '您的订单已发货');
+    assert.equal(inst(res2.d, 'langchain').status, 'loaded_before_init');
+    const spans2 = c.spans().slice(countBefore);
+    const names2 = spans2.map((s) => s.scope + ':' + s.name).join(',');
+    const lc2 = spans2.filter((s) => s.scope.includes('openinference-instrumentation-langchain') && s.attrs['openinference.span.kind'] === 'LLM');
+    const oai2 = spans2.filter((s) => s.scope.includes('openinference-instrumentation-openai'));
+    assert.equal(lc2.length, 1, names2);
+    assert.equal(oai2.length, 0, names2);
+
+    // 3. Without OpenInference openai instrumentation, loaded_before_init LangChain should not claim LangChain already records calls.
+    const { result: bare } = await runScript(
+      'lcbare',
+      `require('@langchain/core/callbacks/manager');\nconst otel = require('@flashcat/genai-otel');\nconsole.log('RESULT:' + JSON.stringify(otel.init({ serviceName: 'x', exporter: 'none', metrics: false })));`,
+      { ext: 'cjs' },
+    );
+    assert.equal(inst(bare, 'langchain').status, 'loaded_before_init');
+    assert.equal(inst(bare, 'openai').status, 'instrumentation_not_installed');
+    assert.deepEqual(bare.problems, [
+      '检测到 openai 7.55.0，但没装对应的插桩包，这部分调用不会产生 span；请执行 npm install @arizeai/openinference-instrumentation-openai',
+    ]);
+  }));
+
 test('A foreign shimmer wrapper reports skipped_conflict by default, and prefer=flashcat installs instrumentation anyway', async () => {
   const pre = `
 const otel = require('@flashcat/genai-otel');

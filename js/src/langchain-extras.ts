@@ -27,9 +27,11 @@ const METHOD = 'completionWithRetry';
 
 export class LangChainOpenAIDedupe extends InstrumentationBase {
   private readonly patched = new Set<any>();
+  private readonly shouldSuppress: () => boolean;
 
-  constructor(config: Record<string, unknown> = {}) {
+  constructor(shouldSuppress: () => boolean = () => true, config: Record<string, unknown> = {}) {
     super(LANGCHAIN_OPENAI_SCOPE, VERSION, config);
+    this.shouldSuppress = shouldSuppress;
   }
 
   protected init() {
@@ -57,8 +59,10 @@ export class LangChainOpenAIDedupe extends InstrumentationBase {
       }
       if (!proto || !Object.prototype.hasOwnProperty.call(proto, METHOD)) continue;
       if (typeof proto[METHOD] !== 'function' || isWrapped(proto[METHOD])) continue;
+      const shouldSuppress = this.shouldSuppress;
       this._wrap(proto, METHOD, (original: (...a: any[]) => any) =>
         function suppressedCompletion(this: unknown, ...args: any[]) {
+          if (!shouldSuppress()) return original.apply(this, args);
           return otelContext.with(suppressTracing(otelContext.active()), () => original.apply(this, args));
         },
       );
@@ -77,8 +81,24 @@ export class LangChainOpenAIDedupe extends InstrumentationBase {
   }
 }
 
-/** Install the dedupe next to LangChain instrumentation. Construction enables it with a tracer from the global provider. */
-export function augmentLangChain(): boolean {
-  state().instances['langchain-openai'] = { source: 'flashcat', inst: new LangChainOpenAIDedupe() };
+/**
+ * Install the dedupe next to LangChain instrumentation.
+ * Only suppress openai spans when OpenInference LangChain instrumentation has actually patched CallbackManager.
+ * When `@langchain/core` was loaded before init and `isPatched` is unavailable, skip installing the dedupe so
+ * fallback openai spans are never suppressed.
+ */
+export function augmentLangChain(_inst?: unknown, loaded = false, mod?: any): boolean {
+  const isPatched =
+    typeof mod?.isPatched === 'function'
+      ? () => {
+          try {
+            return Boolean(mod.isPatched());
+          } catch {
+            return false;
+          }
+        }
+      : undefined;
+  if (loaded && !isPatched) return false;
+  state().instances['langchain-openai'] = { source: 'flashcat', inst: new LangChainOpenAIDedupe(isPatched) };
   return true;
 }
