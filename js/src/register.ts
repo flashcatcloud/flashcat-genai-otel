@@ -7,10 +7,13 @@
  * 3. Apply the ESM fallback for OpenInference and built-in MCP instrumentation.
  */
 
+import { realpathSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isMainThread } from 'node:worker_threads';
+import { resolveEsmEntry } from './loader';
 import { log } from './log';
 import { boot } from './register-common';
 import { state } from './state';
-import { isMainThread } from 'node:worker_threads';
 
 boot();
 
@@ -48,12 +51,38 @@ for (const [lib, specifier] of isMainThread ? ESM_MANUAL : []) {
  * instrumentation's own patch. Pass a plain copy of the namespace, because the patch also wraps top-level functions and namespace
  * properties are read-only. Classes and prototypes are shared, so the wrapped Runner.run and model methods reach the app.
  */
+function sameFileUrl(a: string, b: string): boolean {
+  if (a === b) return true;
+  try {
+    return pathToFileURL(realpathSync(fileURLToPath(a))).href === pathToFileURL(realpathSync(fileURLToPath(b))).href;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Import a package from the application's dependency tree. Keep the bare specifier when this package resolves the same
+ * canonical file so import-in-the-middle still recognizes the package specifier; otherwise use the app's resolved file URL
+ * so isolated layouts such as pnpm work without false warnings.
+ */
+function esmImportTarget(specifier: string): string {
+  const appUrl = resolveEsmEntry(specifier);
+  if (!appUrl) return specifier;
+  try {
+    const selfUrl = import.meta.resolve(specifier);
+    if (sameFileUrl(selfUrl, appUrl)) return specifier;
+  } catch {
+    // Fall back to the application's copy when the bare specifier is unreachable from this package.
+  }
+  return appUrl;
+}
+
 if (isMainThread) {
   const rec = state().instances['openai-agents'];
   if (rec?.source === 'upstream' && typeof rec.inst?.getModuleDefinitions === 'function') {
     const specifier = '@openai/agents';
     try {
-      const mod: any = await import(specifier);
+      const mod: any = await import(esmImportTarget(specifier));
       if (!mod?.Runner?.prototype?.run?.__wrapped) {
         for (const def of rec.inst.getModuleDefinitions()) {
           if (def?.name === '@openai/agents' && typeof def.patch === 'function') def.patch({ ...mod });

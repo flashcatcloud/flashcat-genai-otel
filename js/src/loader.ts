@@ -3,9 +3,10 @@
  */
 
 import { metrics } from '@opentelemetry/api';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { ALIASES, CATALOG, type Choice, type Entry } from './catalog';
 import { log } from './log';
 import { localRequire } from './req';
@@ -66,6 +67,55 @@ export function findPackage(name: string, bases: string[]): { dir: string; versi
     }
   }
   return undefined;
+}
+
+const ESM_CONDITIONS = new Set(['node', 'import', 'default']);
+
+function pickEsmTarget(target: unknown): string | undefined {
+  if (typeof target === 'string') return target;
+  if (Array.isArray(target)) {
+    for (const item of target) {
+      const hit = pickEsmTarget(item);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (target && typeof target === 'object') {
+    for (const [k, v] of Object.entries(target as Record<string, unknown>)) {
+      if (!ESM_CONDITIONS.has(k)) continue;
+      const hit = pickEsmTarget(v);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolve a package's canonical ESM entry file URL from the application's directories.
+ * Bare import() inside this package fails under strict isolated layouts such as pnpm when the target is not a direct dependency.
+ */
+export function resolveEsmEntry(pkgName: string, bases: string[] = appBases()): string | undefined {
+  const pkg = findPackage(pkgName, bases);
+  if (!pkg) return undefined;
+  try {
+    const manifest = JSON.parse(readFileSync(path.join(pkg.dir, 'package.json'), 'utf8'));
+    const exp = manifest?.exports;
+    let rel: string | undefined;
+    if (typeof exp === 'string') {
+      rel = exp;
+    } else if (exp && typeof exp === 'object') {
+      const hasSubpaths = Object.keys(exp).some((k) => k.startsWith('.'));
+      rel = pickEsmTarget(hasSubpaths ? (exp as Record<string, unknown>)['.'] : exp);
+    } else {
+      rel = typeof manifest?.main === 'string' ? manifest.main : 'index.js';
+    }
+    if (!rel) return undefined;
+    const full = path.resolve(pkg.dir, rel);
+    if (!existsSync(full) || !statSync(full).isFile()) return undefined;
+    return pathToFileURL(realpathSync(full)).href;
+  } catch {
+    return undefined;
+  }
 }
 
 function resolveFrom(specifier: string, bases: string[]): string | undefined {

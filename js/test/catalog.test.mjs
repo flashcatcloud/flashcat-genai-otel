@@ -2,7 +2,9 @@
 // Point all model SDKs at local test servers.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { runScript, startCollector, startFakeAnthropic, startFakeOpenAI } from './helpers.mjs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { appDir, ROOT, runScript, startCollector, startFakeAnthropic, startFakeOpenAI } from './helpers.mjs';
 
 let openai;
 let anthropic;
@@ -310,6 +312,75 @@ for (const [label, api, ext] of [
       assert.equal(models[0].parent, ag.spanId);
     }));
 }
+
+test('OpenAI Agents model calls preserve active session and tracing suppression added inside withTrace', () =>
+  withCollector(async (c, env) => {
+    const code = `
+globalThis.fetch = ((f) => (u, o) => (String(u?.url ?? u).startsWith('http://127.0.0.1') ? f(u, o) : Promise.resolve(new Response('{}'))))(globalThis.fetch);
+const otel = require('@flashcat/genai-otel');
+otel.init({ serviceName: 'x', metrics: false });
+const { context } = require('@opentelemetry/api');
+const { suppressTracing } = require('@opentelemetry/core');
+const { Agent, run, setOpenAIAPI, withTrace } = require('@openai/agents');
+(async () => {
+  setOpenAIAPI('responses');
+  const agent = new Agent({ name: 'kefu', instructions: '你是客服', model: 'gpt-4o' });
+  const r1 = await withTrace('order-flow', () =>
+    otel.session({ conversationId: 'c-inner', userId: 'u-inner' }, () => run(agent, '我的订单到哪了')),
+  );
+  const r2 = await withTrace('suppressed-flow', () =>
+    context.with(suppressTracing(context.active()), () => run(agent, '静默调用')),
+  );
+  await otel.flush();
+  console.log('RESULT:' + JSON.stringify({ out1: r1.finalOutput, out2: r2.finalOutput }));
+})();`;
+    const { result } = await runScript('agents7', code, {
+      ext: 'cjs',
+      env: { ...env, OTEL_SERVICE_NAME: 'x', OPENAI_BASE_URL: openai.url, OPENAI_API_KEY: 'sk-test', OPENAI_AGENTS_DISABLE_TRACING: '0' },
+    });
+    assert.ok(result.out1 && result.out2);
+    const spans = c.spans();
+    const names = spans.map((s) => s.scope + ':' + s.name).join(',');
+    const models = spans.filter((s) => s.scope.includes('openinference-instrumentation-openai'));
+    assert.equal(models.length, 1, 'The suppressed run produces no OpenAI model span: ' + names);
+    const ag = spans.find((s) => s.name === 'invoke_agent kefu' && s.traceId === models[0].traceId);
+    assert.ok(ag, names);
+    assert.equal(models[0].parent, ag.spanId);
+    assert.equal(models[0].attrs['gen_ai.conversation.id'], 'c-inner');
+    assert.equal(models[0].attrs['user.id'], 'u-inner');
+  }));
+
+test('OpenAI Agents ESM fallback resolves @openai/agents from the app directory when register runs from an isolated package', () =>
+  withCollector(async (c, env) => {
+    const directUrl = pathToFileURL(join(appDir('main'), 'node_modules', '@openai', 'agents', 'dist', 'index.mjs')).href;
+    const code = `
+globalThis.fetch = ((f) => (u, o) => (String(u?.url ?? u).startsWith('http://127.0.0.1') ? f(u, o) : Promise.resolve(new Response('{}'))))(globalThis.fetch);
+const otel = await import('@flashcat/genai-otel');
+// Load the direct ESM entry URL first so import-in-the-middle does not intercept it; the wrappers must already come from register.mjs.
+const direct = await import(${JSON.stringify(directUrl)});
+const { Agent, run } = await import('@openai/agents');
+const agent = new Agent({ name: 'kefu', instructions: '你是客服', model: 'gpt-4o' });
+const r = await run(agent, '我的订单到哪了');
+await otel.flush();
+console.log('RESULT:' + JSON.stringify({
+  out: r.finalOutput,
+  runWrapped: Boolean(direct.Runner?.prototype?.run?.__wrapped),
+  modelWrapped: Boolean(direct.OpenAIResponsesModel?.prototype?.getResponse?.__wrapped),
+}));`;
+    // Import register.mjs from ROOT/dist where @openai/agents is not installed, simulating an isolated pnpm layout.
+    const isolatedRegister = pathToFileURL(join(ROOT, 'dist', 'register.mjs')).href;
+    const { result, stderr } = await runScript('main', code, {
+      ext: 'mjs',
+      nodeArgs: ['--import', isolatedRegister],
+      env: { ...env, OTEL_SERVICE_NAME: 'x', OPENAI_BASE_URL: openai.url, OPENAI_API_KEY: 'sk-test', OPENAI_AGENTS_DISABLE_TRACING: '0' },
+    });
+    assert.ok(result.out);
+    assert.equal(result.runWrapped, true, 'register.mjs patched the app copy of @openai/agents directly');
+    assert.equal(result.modelWrapped, true, 'agents-extras patched OpenAIResponsesModel on the app copy');
+    assert.ok(!stderr.includes('openai-agents 的 ESM 补丁没有打上'), stderr);
+    const agSpans = c.spans().filter((s) => s.name === 'invoke_agent kefu');
+    assert.equal(agSpans.length, 1, c.spans().map((s) => s.scope + ':' + s.name).join(','));
+  }));
 
 for (const content of [false, 'span']) {
   test(`AI SDK 7 registers a native OpenTelemetry integration: ${content === false ? 'capture off forces recordInputs and recordOutputs to false' : 'capture on records and masks content'}`, () =>

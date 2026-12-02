@@ -7,29 +7,38 @@
  * OpenInference for openai 7) starts each model span as a new trace unless the application wraps the run in its own span
  * (verified Dec 1, 2026 with @openai/agents 0.23 and openai 7.66).
  *
- * Wrap getResponse and getStreamedResponse on the Agents SDK's OpenAI model classes so each call runs in the context
- * the processor recorded for the current Agents span. The model span then becomes a child of invoke_agent.
+ * Wrap getResponse and getStreamedResponse on the Agents SDK's OpenAI model classes so each call runs with the
+ * processor's current Agents span attached to the active context. The model span then becomes a child of invoke_agent
+ * without discarding session, baggage, or tracing suppression from the caller's context.
  * Hook in through `_patchRunner`, which upstream calls with the Agents module when it loads, so the wrap also covers ESM imports.
  * The processor and its record maps are private. Names were verified against 0.2.0 (^0.2.0 resolves to 0.2.x).
  * Missing fields leave the call unchanged, and instrumentation errors never reach the application.
  */
 
-import { context as otelContext, type Context } from '@opentelemetry/api';
+import { context as otelContext, trace, type Context, type Span } from '@opentelemetry/api';
 import { isWrapped } from '@opentelemetry/instrumentation';
 
 const MODEL_CLASSES = ['OpenAIChatCompletionsModel', 'OpenAIResponsesModel'];
 
-/** The context recorded for the current Agents span, or for the current trace when the span has no record yet. */
-function recordedContext(processor: any, agents: any): Context | undefined {
+/** The OTel span recorded for the current Agents span, or for the current trace when the span has no record yet. */
+function recordedSpan(processor: any, agents: any): Span | undefined {
   try {
     const span = agents.getCurrentSpan?.();
     const rec = span ? processor?._spanRecords?.get?.(span) : undefined;
-    if (rec?.context) return rec.context;
+    const fromSpan = rec?.span ?? (rec?.context ? trace.getSpan(rec.context) : undefined);
+    if (fromSpan) return fromSpan;
     const tr = agents.getCurrentTrace?.();
-    return tr ? processor?._traceRecords?.get?.(tr)?.context : undefined;
+    const trec = tr ? processor?._traceRecords?.get?.(tr) : undefined;
+    return trec?.span ?? (trec?.context ? trace.getSpan(trec.context) : undefined);
   } catch {
     return undefined;
   }
+}
+
+/** Attach the recorded agent span to the active context so session, baggage, and tracing suppression stay intact. */
+function withRecordedSpan(processor: any, agents: any): Context | undefined {
+  const span = recordedSpan(processor, agents);
+  return span ? trace.setSpan(otelContext.active(), span) : undefined;
 }
 
 /** Run every step of an async iterator in ctx. The generator body runs during next(), where the model request starts. */
@@ -51,7 +60,7 @@ export function patchAgentModels(inst: any, agents: any): void {
     if (typeof proto.getResponse === 'function' && !isWrapped(proto.getResponse)) {
       inst._wrap(proto, 'getResponse', (original: (...a: any[]) => any) =>
         function patchedGetResponse(this: unknown, ...args: any[]) {
-          const ctx = recordedContext(processor(), agents);
+          const ctx = withRecordedSpan(processor(), agents);
           return ctx ? otelContext.with(ctx, () => original.apply(this, args)) : original.apply(this, args);
         },
       );
@@ -59,8 +68,8 @@ export function patchAgentModels(inst: any, agents: any): void {
     if (typeof proto.getStreamedResponse === 'function' && !isWrapped(proto.getStreamedResponse)) {
       inst._wrap(proto, 'getStreamedResponse', (original: (...a: any[]) => any) =>
         function patchedGetStreamedResponse(this: unknown, ...args: any[]) {
-          const ctx = recordedContext(processor(), agents);
-          const res = original.apply(this, args);
+          const ctx = withRecordedSpan(processor(), agents);
+          const res = ctx ? otelContext.with(ctx, () => original.apply(this, args)) : original.apply(this, args);
           return ctx && typeof res?.next === 'function' ? bindIterator(ctx, res) : res;
         },
       );
