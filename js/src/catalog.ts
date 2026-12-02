@@ -46,6 +46,8 @@
 
 import { augmentOpenInferenceOpenAI, augmentUpstreamOpenAI } from './openai-extras';
 import { augmentUpstreamAnthropic } from './anthropic-extras';
+import { augmentOpenAIAgents } from './agents-extras';
+import { augmentLangChain } from './langchain-extras';
 import { GoogleGenAIInstrumentation } from './google-genai';
 import { McpClientInstrumentation } from './mcp';
 
@@ -65,7 +67,7 @@ export interface Choice {
   /** Constructor options. */
   config?: (contentEnabled: boolean) => Record<string, unknown>;
   /** Optional post-construction setup, such as adding cache tokens and TTFT to upstream OpenAI spans. Failures are ignored. */
-  augment?: (inst: any) => unknown;
+  augment?: (inst: any, loaded?: boolean, mod?: any, bases?: string[]) => unknown;
   /** Built-in instrumentation (source=flashcat). Instantiate directly and resolve the target library from bases. */
   create?: (contentEnabled: boolean, bases: string[]) => any;
 }
@@ -168,7 +170,11 @@ export const CATALOG: Entry[] = [
           pkg: '@opentelemetry/instrumentation-openai-agents',
           className: 'OpenAIAgentsInstrumentation',
           bundled: true,
-          config: upstreamContent,
+          // Defer enable() until after augmentOpenAIAgents runs: in 0.2.0, ES2022 class fields (_processor, _module)
+          // overwrite values set if super() replays an import-in-the-middle hook synchronously before construction finishes.
+          config: (on) => ({ ...upstreamContent(on), enabled: false }),
+          // Upstream never activates the agent span's context, so model spans would start new traces. See agents-extras.ts.
+          augment: augmentOpenAIAgents,
         };
       }
       return { source: 'upstream', kind: 'skip', supported: '>=0.14.0 <1' };
@@ -189,6 +195,8 @@ export const CATALOG: Entry[] = [
         className: 'LangChainInstrumentation',
         bundled: false,
         config: () => ({}),
+        // @langchain/openai calls the openai SDK, which openai instrumentation would record a second time. See langchain-extras.ts.
+        augment: augmentLangChain,
       };
     },
     probes: [{ specifier: '@langchain/core/callbacks/manager', path: ['CallbackManager', '_configureSync'] }],

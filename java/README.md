@@ -256,7 +256,7 @@ Initialization in code and Spring Boot work without this constraint.
 
 ## LangChain4j (OpenInference)
 
-LangChain4j lacks a global registration entry point for automatic SDK setup. Add OpenInference's LangChain4j instrumentation and attach the listeners it creates to the model builder and AiServices.
+LangChain4j lacks a global registration entry point for automatic SDK setup. Add OpenInference's LangChain4j instrumentation and attach the listeners it creates in code.
 Pass the content capture switch explicitly to OpenInference's `TraceConfig`. By default, OpenInference records conversation content, and Flashcat masking does not cover those attributes.
 
 ```xml
@@ -267,6 +267,14 @@ Pass the content capture switch explicitly to OpenInference's `TraceConfig`. By 
 </dependency>
 ```
 
+With AiServices, take model spans from the model listener and keep only the AI Service span from the AI Service listeners. Do not register the full `createAiServiceListeners()` list together with `createModelListener()`.
+In OpenInference 0.1.9 both record every model call, so its usage is counted twice. The AI Service listeners also have two gaps of their own:
+
+- Their LLM spans report the model as `unknown`, so cost cannot be priced.
+- They create the tool span only after the tool returns, so the span lasts about 0 ms and shows success even when the tool throws.
+
+Mark tools with `Flashcat.tool` instead.
+
 ```java
 boolean content = FlashcatGenAI.captureContentEnabled();
 LangChain4jInstrumentor oi = LangChain4jInstrumentor.instrument(
@@ -275,15 +283,35 @@ LangChain4jInstrumentor oi = LangChain4jInstrumentor.instrument(
 ChatModel model = OpenAiChatModel.builder()
         .apiKey(System.getenv("OPENAI_API_KEY"))
         .modelName("gpt-4o")
-        .listeners(List.of(oi.createModelListener()))          // One LLM span per model call
+        .listeners(Collections.singletonList(oi.createModelListener()))   // One LLM span per model call, with the model name and usage
         .build();
 
 Assistant assistant = AiServices.builder(Assistant.class)
         .chatModel(model)
-        .registerListeners(oi.createAiServiceListeners())       // Spans for AI Service calls and tool execution
+        .tools(new OrderTools())
+        .registerListeners(oi.createAiServiceListeners().stream()         // Keep only the AI Service span (AGENT)
+                .filter(l -> !(l instanceof LangChain4jServiceRequestIssuedListener
+                        || l instanceof LangChain4jServiceResponseReceivedListener
+                        || l instanceof LangChain4jToolExecutedEventListener))
+                .collect(Collectors.toList()))
         .build();
+
+class OrderTools {
+    @Tool("Look up the shipping status of an order")
+    String lookupOrder(String orderId) {
+        return Flashcat.tool("lookup_order", () -> orders.status(orderId)); // Real duration and error status
+    }
+}
+
+try (Flashcat.Session s = Flashcat.session().conversationId(memoryId).userId(userId).start()) {
+    String answer = Flashcat.trace("order-request", () -> assistant.chat(memoryId, question));
+}
 ```
 
+- With OpenInference 0.1.9 and LangChain4j 1.x, under the Java Agent and with `FlashcatGenAI.init()` alike, this produces one trace per request. The trace holds the AI Service span, one model span per call with the model name and usage, and one tool span per call with its duration and error status.
+  OpenInference does not make the AI Service span current, so the model and tool spans are its siblings under the enclosing Flashcat span rather than its children.
+- `@MemoryId` is not recorded as the session ID. Pass the same value to `Flashcat.session()`. With the Java Agent, run the AI Service call inside `Flashcat.trace` (or agent / workflow) so the session reaches these spans (see “Sessions”).
+- When you call `ChatModel` directly without AiServices, attach only `createModelListener()`.
 - Spans use the global OpenTelemetry instance (bridged by the Java Agent or registered by the SDK during initialization in code). Session processing works as usual.
 - In diagnostics, `langchain4j` has `status` set to `instrumentation_not_installed` when the OpenInference package is absent (also recorded in `problems`) or `installed` when present. The SDK cannot detect whether the listener is attached, and `hint` notes this.
 - Using `langchain4j-open-ai-official` (which uses openai-java) with the Java Agent counts both the openai-java span and the LangChain4j LLM span. Choose one instrumentation source.

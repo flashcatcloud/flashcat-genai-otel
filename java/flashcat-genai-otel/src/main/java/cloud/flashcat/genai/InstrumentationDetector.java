@@ -164,8 +164,11 @@ final class InstrumentationDetector {
             lc4j.put("lib_version", version(u));
             if (find(loader, "com/arize/instrumentation/langchain4j/LangChain4jInstrumentor.class") != null) {
                 lc4j.put("status", "installed");
+                // Registering the full createAiServiceListeners() list next to createModelListener() records each model call twice. See README.
                 lc4j.put("hint", "已检测到 OpenInference 的 langchain4j 插桩：把 LangChain4jInstrumentor.instrument(traceConfig).createModelListener() "
-                        + "挂到 ChatModel builder 的 listeners 上，createAiServiceListeners() 注册到 AiServices；traceConfig 的 hideInputs / hideOutputs "
+                        + "挂到 ChatModel builder 的 listeners 上；走 AiServices 时只注册 createAiServiceListeners() 里 AI Service 本身的 listener，"
+                        + "去掉 LangChain4jServiceRequestIssuedListener、LangChain4jServiceResponseReceivedListener 和 LangChain4jToolExecutedEventListener，"
+                        + "否则同一次模型调用会记两次，工具改用 Flashcat.tool 标出（见 README 的 LangChain4j 一节）；traceConfig 的 hideInputs / hideOutputs "
                         + "按 FlashcatGenAI.captureContentEnabled() 取反设置，否则正文开关不生效");
             } else {
                 lc4j.put("status", "instrumentation_not_installed");

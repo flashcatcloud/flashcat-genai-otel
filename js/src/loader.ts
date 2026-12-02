@@ -3,9 +3,10 @@
  */
 
 import { metrics } from '@opentelemetry/api';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { ALIASES, CATALOG, type Choice, type Entry } from './catalog';
 import { log } from './log';
 import { localRequire } from './req';
@@ -66,6 +67,55 @@ export function findPackage(name: string, bases: string[]): { dir: string; versi
     }
   }
   return undefined;
+}
+
+const ESM_CONDITIONS = new Set(['node', 'import', 'default']);
+
+function pickEsmTarget(target: unknown): string | undefined {
+  if (typeof target === 'string') return target;
+  if (Array.isArray(target)) {
+    for (const item of target) {
+      const hit = pickEsmTarget(item);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (target && typeof target === 'object') {
+    for (const [k, v] of Object.entries(target as Record<string, unknown>)) {
+      if (!ESM_CONDITIONS.has(k)) continue;
+      const hit = pickEsmTarget(v);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolve a package's canonical ESM entry file URL from the application's directories.
+ * Bare import() inside this package fails under strict isolated layouts such as pnpm when the target is not a direct dependency.
+ */
+export function resolveEsmEntry(pkgName: string, bases: string[] = appBases()): string | undefined {
+  const pkg = findPackage(pkgName, bases);
+  if (!pkg) return undefined;
+  try {
+    const manifest = JSON.parse(readFileSync(path.join(pkg.dir, 'package.json'), 'utf8'));
+    const exp = manifest?.exports;
+    let rel: string | undefined;
+    if (typeof exp === 'string') {
+      rel = exp;
+    } else if (exp && typeof exp === 'object') {
+      const hasSubpaths = Object.keys(exp).some((k) => k.startsWith('.'));
+      rel = pickEsmTarget(hasSubpaths ? (exp as Record<string, unknown>)['.'] : exp);
+    } else {
+      rel = typeof manifest?.main === 'string' ? manifest.main : 'index.js';
+    }
+    if (!rel) return undefined;
+    const full = path.resolve(pkg.dir, rel);
+    if (!existsSync(full) || !statSync(full).isFile()) return undefined;
+    return pathToFileURL(realpathSync(full)).href;
+  } catch {
+    return undefined;
+  }
 }
 
 function resolveFrom(specifier: string, bases: string[]): string | undefined {
@@ -207,11 +257,11 @@ export function load(opts: LoadOptions): InstrumentationItem[] {
         continue;
       }
       let inst: any;
+      let mod: any;
       if (choice.create) {
         // Constructing built-in instrumentation enables it with a tracer from the global provider.
         inst = choice.create(opts.contentEnabled, bases);
       } else {
-        let mod: any;
         try {
           mod = loadOptional(choice.pkg!, bases, !!choice.bundled);
         } catch (e) {
@@ -238,14 +288,14 @@ export function load(opts: LoadOptions): InstrumentationItem[] {
       // Streaming responses with usage can then throw TypeError into application code. NodeSDK and registerInstrumentations
       // normally call setMeterProvider, so call it explicitly when constructing the instrumentation directly.
       if (typeof inst.setMeterProvider === 'function') inst.setMeterProvider(metrics.getMeterProvider());
-      if (typeof inst.isEnabled === 'function' && !inst.isEnabled()) inst.enable();
       if (choice.augment) {
         try {
-          choice.augment(inst);
+          choice.augment(inst, loaded, mod, bases);
         } catch {
           // Continue using the base instrumentation if augmentation fails.
         }
       }
+      if (typeof inst.isEnabled === 'function' && !inst.isEnabled()) inst.enable();
       state().instances[entry.lib] = { source: choice.source, inst };
       if (loaded) {
         item.status = 'loaded_before_init';
@@ -270,11 +320,16 @@ const MODEL_SDKS = new Set(['openai', 'anthropic', 'google-genai']);
  */
 export function silentGapProblems(items: InstrumentationItem[]): string[] {
   const out: string[] = [];
+  // LangChain instrumentation already records model calls made through @langchain/openai, and langchain-extras.ts keeps
+  // openai instrumentation from recording them again, so only direct openai calls depend on the missing package.
+  const langchainOn = items.some((i) => i.lib === 'langchain' && i.status === 'installed');
   for (const item of items) {
     const target = CATALOG.find((e) => e.lib === item.lib)?.target ?? item.lib;
     const lib = `${target} ${item.lib_version ?? ''}`.trim();
     let p: string | undefined;
-    if (item.status === 'instrumentation_not_installed') {
+    if (item.status === 'instrumentation_not_installed' && item.lib === 'openai' && langchainOn) {
+      p = `检测到 ${lib}，但没装对应的插桩包：经 LangChain 发起的模型调用已由 LangChain 插桩记录，应用直接调用 openai 的部分不会产生 span；需要时执行 ${item.hint ?? '安装对应的插桩包'}，LangChain 的调用不会因此重复计数`;
+    } else if (item.status === 'instrumentation_not_installed') {
       p = `检测到 ${lib}，但没装对应的插桩包，这部分调用不会产生 span；请执行 ${item.hint ?? '安装对应的插桩包'}`;
     } else if (item.status === 'skipped_version' && MODEL_SDKS.has(item.lib)) {
       p = `检测到 ${lib}，不在插桩支持的版本范围（${item.supported ?? '见 README'}）内，模型调用不会产生 span`;

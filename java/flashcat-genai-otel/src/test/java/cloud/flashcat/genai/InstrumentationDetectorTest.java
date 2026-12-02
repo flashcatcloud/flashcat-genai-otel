@@ -140,6 +140,8 @@ class InstrumentationDetectorTest {
         lc4j = entry(r, "langchain4j", null);
         assertEquals("installed", lc4j.get("status"));
         assertTrue(String.valueOf(lc4j.get("hint")).contains("captureContentEnabled"), String.valueOf(lc4j.get("hint")));
+        // The full AI Service listener list next to the model listener records each model call twice, so the hint names the ones to drop.
+        assertTrue(String.valueOf(lc4j.get("hint")).contains("LangChain4jServiceRequestIssuedListener"), String.valueOf(lc4j.get("hint")));
         assertTrue(r.problems.isEmpty(), r.problems.toString());
     }
 
