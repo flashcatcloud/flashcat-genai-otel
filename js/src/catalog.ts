@@ -170,7 +170,9 @@ export const CATALOG: Entry[] = [
           pkg: '@opentelemetry/instrumentation-openai-agents',
           className: 'OpenAIAgentsInstrumentation',
           bundled: true,
-          config: upstreamContent,
+          // Defer enable() until after augmentOpenAIAgents runs: in 0.2.0, ES2022 class fields (_processor, _module)
+          // overwrite values set if super() replays an import-in-the-middle hook synchronously before construction finishes.
+          config: (on) => ({ ...upstreamContent(on), enabled: false }),
           // Upstream never activates the agent span's context, so model spans would start new traces. See agents-extras.ts.
           augment: augmentOpenAIAgents,
         };

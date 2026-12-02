@@ -288,7 +288,6 @@ export function load(opts: LoadOptions): InstrumentationItem[] {
       // Streaming responses with usage can then throw TypeError into application code. NodeSDK and registerInstrumentations
       // normally call setMeterProvider, so call it explicitly when constructing the instrumentation directly.
       if (typeof inst.setMeterProvider === 'function') inst.setMeterProvider(metrics.getMeterProvider());
-      if (typeof inst.isEnabled === 'function' && !inst.isEnabled()) inst.enable();
       if (choice.augment) {
         try {
           choice.augment(inst, loaded, mod, bases);
@@ -296,6 +295,7 @@ export function load(opts: LoadOptions): InstrumentationItem[] {
           // Continue using the base instrumentation if augmentation fails.
         }
       }
+      if (typeof inst.isEnabled === 'function' && !inst.isEnabled()) inst.enable();
       state().instances[entry.lib] = { source: choice.source, inst };
       if (loaded) {
         item.status = 'loaded_before_init';

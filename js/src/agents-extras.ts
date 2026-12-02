@@ -88,5 +88,13 @@ export function augmentOpenAIAgents(inst: any): boolean {
       // Keep the upstream spans if the model wrap fails.
     }
   };
+  // Also cover callers that pass an already-enabled instrumentation whose module was patched earlier.
+  if (inst._module) {
+    try {
+      patchAgentModels(inst, inst._module);
+    } catch {
+      // Keep the upstream spans if the model wrap fails.
+    }
+  }
   return true;
 }

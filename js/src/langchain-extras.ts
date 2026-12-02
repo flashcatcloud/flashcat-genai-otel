@@ -64,13 +64,19 @@ function exportsContainProto(mod: any, proto: unknown): boolean {
   return false;
 }
 
+function isLangChainOpenAICacheFile(filename: string): boolean {
+  return filename.replace(/\\/g, '/').includes('/@langchain/openai/');
+}
+
 export class LangChainOpenAIDedupe extends InstrumentationBase {
   private readonly patched = new Set<any>();
   private readonly shouldSuppress: (proto: any) => boolean;
 
   constructor(shouldSuppress: (proto: any) => boolean = () => true, config: Record<string, unknown> = {}) {
-    super(LANGCHAIN_OPENAI_SCOPE, VERSION, config);
+    // Pass enabled: false so super() cannot synchronously replay import-in-the-middle hooks before ES2022 class fields initialize.
+    super(LANGCHAIN_OPENAI_SCOPE, VERSION, { ...config, enabled: false });
     this.shouldSuppress = shouldSuppress;
+    if (config.enabled !== false) this.enable();
   }
 
   protected init() {
@@ -98,10 +104,16 @@ export class LangChainOpenAIDedupe extends InstrumentationBase {
       }
       if (!proto || !Object.prototype.hasOwnProperty.call(proto, METHOD)) continue;
       if (typeof proto[METHOD] !== 'function' || isWrapped(proto[METHOD])) continue;
-      const shouldSuppress = this.shouldSuppress;
+      const self = this;
       this._wrap(proto, METHOD, (original: (...a: any[]) => any) =>
         function suppressedCompletion(this: unknown, ...args: any[]) {
-          if (!shouldSuppress(proto)) return original.apply(this, args);
+          let suppress = false;
+          try {
+            suppress = self.shouldSuppress(proto);
+          } catch {
+            suppress = false;
+          }
+          if (!suppress) return original.apply(this, args);
           return otelContext.with(suppressTracing(otelContext.active()), () => original.apply(this, args));
         },
       );
@@ -139,28 +151,35 @@ export function augmentLangChain(_inst?: unknown, loaded = false, mod?: any, bas
       : undefined;
   if (loaded && !globalIsPatched) return false;
 
-  const cjsProtoCache = new WeakMap<object, boolean>();
-  const resolveCjsOpenAiPath = () => resolveFrom(LC_OPENAI_PKG, bases);
-  const isCjsProto = (proto: any): boolean => {
-    if (!proto || typeof proto !== 'object') return false;
-    const cached = cjsProtoCache.get(proto);
-    if (cached !== undefined) return cached;
-    const cjsMod = cjsExports(resolveCjsOpenAiPath());
-    const hit = Boolean(cjsMod && exportsContainProto(cjsMod, proto));
-    cjsProtoCache.set(proto, hit);
-    return hit;
+  const cjsOpenAiPathCache = new WeakMap<object, string | null>();
+  const findCjsOpenAiPath = (proto: any): string | undefined => {
+    if (!proto || typeof proto !== 'object') return undefined;
+    const cached = cjsOpenAiPathCache.get(proto);
+    if (cached !== undefined) return cached ?? undefined;
+    const direct = resolveFrom(LC_OPENAI_PKG, bases);
+    if (direct && exportsContainProto(cjsExports(direct), proto)) {
+      cjsOpenAiPathCache.set(proto, direct);
+      return direct;
+    }
+    for (const m of Object.values(localRequire.cache)) {
+      if (!m?.loaded || !isLangChainOpenAICacheFile(m.filename)) continue;
+      if (exportsContainProto(m.exports, proto)) {
+        cjsOpenAiPathCache.set(proto, m.filename);
+        return m.filename;
+      }
+    }
+    cjsOpenAiPathCache.set(proto, null);
+    return undefined;
   };
 
   const shouldSuppress = (proto: any): boolean => {
-    if (isCjsProto(proto)) {
-      const cjsOpenAiPath = resolveCjsOpenAiPath();
+    const cjsOpenAiPath = findCjsOpenAiPath(proto);
+    if (cjsOpenAiPath) {
       let cmPath: string | undefined;
-      if (cjsOpenAiPath) {
-        try {
-          cmPath = createRequire(cjsOpenAiPath).resolve(LC_MANAGER_SPECIFIER);
-        } catch {
-          // Fall back to resolving from application bases.
-        }
+      try {
+        cmPath = createRequire(cjsOpenAiPath).resolve(LC_MANAGER_SPECIFIER);
+      } catch {
+        // Fall back to resolving from application bases.
       }
       cmPath ??= resolveFrom(LC_MANAGER_SPECIFIER, bases);
       return isCallbackManagerPatched(cjsExports(cmPath));

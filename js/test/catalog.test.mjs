@@ -418,6 +418,43 @@ console.log('RESULT:' + JSON.stringify({
     assert.equal(agSpans.length, 0, 'OPENAI_AGENTS_DISABLE_TRACING=1 set in app code took effect');
   }));
 
+test('OpenAI Agents model calls still nest under invoke_agent when @openai/agents was imported under an ESM hook before init', () =>
+  withCollector(async (c, env) => {
+    const code = `
+import { register } from 'node:module';
+globalThis.fetch = ((f) => (u, o) => (String(u?.url ?? u).startsWith('http://127.0.0.1') ? f(u, o) : Promise.resolve(new Response('{}'))))(globalThis.fetch);
+register('@opentelemetry/instrumentation/hook.mjs', import.meta.url);
+const agents = await import('@openai/agents');
+const { default: OpenAI } = await import('openai');
+const otel = await import('@flashcat/genai-otel');
+otel.init({ serviceName: 'x', metrics: false });
+// Use main's openai 6 client (upstream instrumentation) so the model span is emitted under main's shared-hook layout.
+agents.setDefaultOpenAIClient(new OpenAI({ apiKey: 'sk-test', baseURL: process.env.OPENAI_BASE_URL }));
+const agent = new agents.Agent({ name: 'kefu', instructions: '你是客服', model: 'gpt-4o' });
+const r = await agents.run(agent, '我的订单到哪了');
+await otel.flush();
+console.log('RESULT:' + JSON.stringify({
+  out: r.finalOutput,
+  runWrapped: Boolean(agents.Runner?.prototype?.run?.__wrapped),
+  modelWrapped: Boolean(agents.OpenAIResponsesModel?.prototype?.getResponse?.__wrapped),
+}));`;
+    const { result } = await runScript('main', code, {
+      ext: 'mjs',
+      env: { ...env, OPENAI_BASE_URL: openai.url, OPENAI_API_KEY: 'sk-test', OPENAI_AGENTS_DISABLE_TRACING: '0' },
+    });
+    assert.ok(result.out);
+    assert.equal(result.runWrapped, true);
+    assert.equal(result.modelWrapped, true);
+    const spans = c.spans();
+    const names = spans.map((s) => s.scope + ':' + s.name).join(',');
+    const ag = spans.find((s) => s.name === 'invoke_agent kefu');
+    const models = spans.filter((s) => s.scope === '@opentelemetry/instrumentation-openai');
+    assert.ok(ag, names);
+    assert.equal(models.length, 1, names);
+    assert.equal(models[0].traceId, ag.traceId);
+    assert.equal(models[0].parent, ag.spanId);
+  }));
+
 for (const content of [false, 'span']) {
   test(`AI SDK 7 registers a native OpenTelemetry integration: ${content === false ? 'capture off forces recordInputs and recordOutputs to false' : 'capture on records and masks content'}`, () =>
     withCollector(async (c, env) => {
@@ -663,6 +700,62 @@ const { ChatOpenAI } = require('@langchain/openai');
     const oai2 = spans2.filter((s) => s.scope.includes('openinference-instrumentation-openai'));
     assert.equal(lc2.length, 1, names2);
     assert.equal(oai2.length, 0, names2);
+  }));
+
+test('When @langchain/openai is imported under an ESM hook before init, LangChainOpenAIDedupe initializes safely without crashing model calls', () =>
+  withCollector(async (c, env) => {
+    const hookParent = pathToFileURL(join(appDir('lcoai'), 'node_modules', '@flashcat', 'genai-otel', 'dist', 'index.mjs')).href;
+    const code = `
+import { register } from 'node:module';
+register('@opentelemetry/instrumentation/hook.mjs', ${JSON.stringify(hookParent)});
+const lcoai = await import('@langchain/openai');
+const otel = await import('@flashcat/genai-otel');
+otel.init({ serviceName: 'x', metrics: false });
+const model = new lcoai.ChatOpenAI({ model: 'gpt-4o', apiKey: 'sk-test', maxRetries: 0, configuration: { baseURL: process.env.OPENAI_BASE_URL } });
+const out = (await model.invoke('我的订单到哪了')).content;
+await otel.flush();
+console.log('RESULT:' + JSON.stringify({
+  out,
+  completionsWrapped: Boolean(lcoai.ChatOpenAICompletions?.prototype?.completionWithRetry?.__wrapped),
+  responsesWrapped: Boolean(lcoai.ChatOpenAIResponses?.prototype?.completionWithRetry?.__wrapped),
+}));`;
+    const { result } = await runScript('lcoai', code, {
+      ext: 'mjs',
+      env: { ...env, OPENAI_BASE_URL: openai.url },
+    });
+    assert.equal(result.out, '您的订单已发货');
+    assert.equal(result.completionsWrapped, true);
+    assert.equal(result.responsesWrapped, true);
+  }));
+
+test('When CJS @langchain/openai is loaded outside app bases, dedupe still resolves its CallbackManager and prevents double counting', () =>
+  withCollector(async (c, env) => {
+    const subEntry = join(appDir('lcoai'), 'index.cjs');
+    const code = `
+const { createRequire } = require('node:module');
+const otel = require('@flashcat/genai-otel');
+otel.init({ serviceName: 'x', metrics: false });
+// Load the app's own CJS CallbackManager as well so the fallback !cjsCm branch cannot mask misclassification.
+require('@langchain/core/callbacks/manager');
+const subReq = createRequire(${JSON.stringify(subEntry)});
+const { ChatOpenAI } = subReq('@langchain/openai');
+(async () => {
+  const model = new ChatOpenAI({ model: 'gpt-4o', apiKey: 'sk-test', maxRetries: 0, configuration: { baseURL: process.env.OPENAI_BASE_URL } });
+  const out = (await model.invoke('我的订单到哪了')).content;
+  await otel.flush();
+  console.log('RESULT:' + JSON.stringify({ out }));
+})();`;
+    const { result } = await runScript('oi', code, {
+      ext: 'cjs',
+      env: { ...env, OPENAI_BASE_URL: openai.url },
+    });
+    assert.equal(result.out, '您的订单已发货');
+    const spans = c.spans();
+    const names = spans.map((s) => s.scope + ':' + s.name).join(',');
+    const lc = spans.filter((s) => s.scope.includes('openinference-instrumentation-langchain') && s.attrs['openinference.span.kind'] === 'LLM');
+    const oai = spans.filter((s) => s.scope.includes('openinference-instrumentation-openai'));
+    assert.equal(lc.length, 1, names);
+    assert.equal(oai.length, 0, names);
   }));
 
 test('A foreign shimmer wrapper reports skipped_conflict by default, and prefer=flashcat installs instrumentation anyway', async () => {
