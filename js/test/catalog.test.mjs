@@ -2,9 +2,11 @@
 // Point all model SDKs at local test servers.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { appDir, ROOT, runScript, startCollector, startFakeAnthropic, startFakeOpenAI } from './helpers.mjs';
+import { appDir, runScript, startCollector, startFakeAnthropic, startFakeOpenAI } from './helpers.mjs';
 
 let openai;
 let anthropic;
@@ -350,7 +352,7 @@ const { Agent, run, setOpenAIAPI, withTrace } = require('@openai/agents');
     assert.equal(models[0].attrs['user.id'], 'u-inner');
   }));
 
-test('OpenAI Agents ESM fallback resolves @openai/agents from the app directory when register runs from an isolated package', () =>
+test('OpenAI Agents ESM fallback resolves @openai/agents from the app directory when register has split import-in-the-middle copies', () =>
   withCollector(async (c, env) => {
     const directUrl = pathToFileURL(join(appDir('main'), 'node_modules', '@openai', 'agents', 'dist', 'index.mjs')).href;
     const code = `
@@ -367,11 +369,11 @@ console.log('RESULT:' + JSON.stringify({
   runWrapped: Boolean(direct.Runner?.prototype?.run?.__wrapped),
   modelWrapped: Boolean(direct.OpenAIResponsesModel?.prototype?.getResponse?.__wrapped),
 }));`;
-    // Import register.mjs from ROOT/dist where @openai/agents is not installed, simulating an isolated pnpm layout.
-    const isolatedRegister = pathToFileURL(join(ROOT, 'dist', 'register.mjs')).href;
+    // Import register.mjs from agents7 (where import-in-the-middle is split and @openai/agents resolves to a different copy than main).
+    const splitRegister = pathToFileURL(join(appDir('agents7'), 'node_modules', '@flashcat', 'genai-otel', 'dist', 'register.mjs')).href;
     const { result, stderr } = await runScript('main', code, {
       ext: 'mjs',
-      nodeArgs: ['--import', isolatedRegister],
+      nodeArgs: ['--import', splitRegister],
       env: { ...env, OTEL_SERVICE_NAME: 'x', OPENAI_BASE_URL: openai.url, OPENAI_API_KEY: 'sk-test', OPENAI_AGENTS_DISABLE_TRACING: '0' },
     });
     assert.ok(result.out);
@@ -380,6 +382,40 @@ console.log('RESULT:' + JSON.stringify({
     assert.ok(!stderr.includes('openai-agents 的 ESM 补丁没有打上'), stderr);
     const agSpans = c.spans().filter((s) => s.name === 'invoke_agent kefu');
     assert.equal(agSpans.length, 1, c.spans().map((s) => s.scope + ':' + s.name).join(','));
+  }));
+
+test('OpenAI Agents is not eagerly imported under --import when import-in-the-middle is shared', () =>
+  withCollector(async (c, env) => {
+    const code = `
+globalThis.fetch = ((f) => (u, o) => (String(u?.url ?? u).startsWith('http://127.0.0.1') ? f(u, o) : Promise.resolve(new Response('{}'))))(globalThis.fetch);
+const otel = await import('@flashcat/genai-otel');
+const traceProviderBefore = globalThis[Symbol.for('openai.agents.core.traceProvider')] !== undefined;
+const sigtermCountBefore = process.listenerCount('SIGTERM');
+// Setting OPENAI_AGENTS_DISABLE_TRACING in app code before importing @openai/agents still takes effect.
+process.env.OPENAI_AGENTS_DISABLE_TRACING = '1';
+const agents = await import('@openai/agents');
+const agent = new agents.Agent({ name: 'kefu', instructions: '你是客服', model: 'gpt-4o' });
+const r = await agents.run(agent, '我的订单到哪了');
+await otel.flush();
+console.log('RESULT:' + JSON.stringify({
+  out: r.finalOutput,
+  traceProviderBefore,
+  sigtermCountBefore,
+  runWrapped: Boolean(agents.Runner?.prototype?.run?.__wrapped),
+  modelWrapped: Boolean(agents.OpenAIResponsesModel?.prototype?.getResponse?.__wrapped),
+}));`;
+    const { result } = await runScript('main', code, {
+      ext: 'mjs',
+      nodeArgs: ['--import', '@flashcat/genai-otel/register'],
+      env: { ...env, OTEL_SERVICE_NAME: 'x', OTEL_METRICS_EXPORTER: 'none', OPENAI_BASE_URL: openai.url, OPENAI_API_KEY: 'sk-test', OPENAI_AGENTS_DISABLE_TRACING: '0' },
+    });
+    assert.ok(result.out);
+    assert.equal(result.traceProviderBefore, false, 'register.mjs did not eagerly construct @openai/agents TraceProvider');
+    assert.equal(result.sigtermCountBefore, 1, 'Only Flashcat SIGTERM listener is installed before @openai/agents is imported');
+    assert.equal(result.runWrapped, true, 'import-in-the-middle still wrapped Runner.run on demand');
+    assert.equal(result.modelWrapped, true, 'agents-extras still wrapped OpenAIResponsesModel on demand');
+    const agSpans = c.spans().filter((s) => s.name === 'invoke_agent kefu');
+    assert.equal(agSpans.length, 0, 'OPENAI_AGENTS_DISABLE_TRACING=1 set in app code took effect');
   }));
 
 for (const content of [false, 'span']) {
@@ -568,6 +604,65 @@ const { ChatOpenAI } = require('@langchain/openai');
     assert.deepEqual(bare.problems, [
       '检测到 openai 7.55.0，但没装对应的插桩包，这部分调用不会产生 span；请执行 npm install @arizeai/openinference-instrumentation-openai',
     ]);
+  }));
+
+test('When CJS @langchain/core is preloaded via --require before --import, dedupe does not suppress fallback openai spans', () =>
+  withCollector(async (c, env) => {
+    const scriptsDir = join(appDir('lcoai'), 'scripts');
+    mkdirSync(scriptsDir, { recursive: true });
+    const preload = join(scriptsDir, `preload-lc-${randomUUID()}.cjs`);
+    writeFileSync(
+      preload,
+      `for (const m of [
+  '@langchain/core/language_models/chat_models',
+  '@langchain/core/language_models/llms',
+  '@langchain/core/runnables',
+  '@langchain/core/output_parsers',
+  '@langchain/core/tools',
+  '@langchain/core/embeddings',
+]) require(m);\n`,
+    );
+
+    // 1. Pre-loaded CJS @langchain/core before --import: register.mjs patches ESM callbacks/manager (flipping
+    // OpenInference's global isPatched() to true), but CJS CallbackManager is still unpatched, so fallback openai span stays.
+    const cjsCode = `
+const otel = require('@flashcat/genai-otel');
+const { ChatOpenAI } = require('@langchain/openai');
+(async () => {
+  const model = new ChatOpenAI({ model: 'gpt-4o', apiKey: 'sk-test', maxRetries: 0, configuration: { baseURL: process.env.OPENAI_BASE_URL } });
+  const out = (await model.invoke('我的订单到哪了')).content;
+  await otel.flush();
+  console.log('RESULT:' + JSON.stringify({ out, d: otel.diagnostics() }));
+})();`;
+    const { result: preloaded } = await runScript('lcoai', cjsCode, {
+      ext: 'cjs',
+      nodeArgs: ['--require', preload, '--import', '@flashcat/genai-otel/register'],
+      env: { ...env, OTEL_SERVICE_NAME: 'x', OTEL_METRICS_EXPORTER: 'none', OPENAI_BASE_URL: openai.url },
+    });
+    assert.equal(preloaded.out, '您的订单已发货');
+    assert.equal(inst(preloaded.d, 'langchain').status, 'loaded_before_init');
+    const spans1 = c.spans();
+    const names1 = spans1.map((s) => s.scope + ':' + s.name).join(',');
+    const lc1 = spans1.filter((s) => s.scope.includes('openinference-instrumentation-langchain') && s.attrs['openinference.span.kind'] === 'LLM');
+    const oai1 = spans1.filter((s) => s.scope.includes('openinference-instrumentation-openai'));
+    assert.equal(lc1.length, 0, names1);
+    assert.equal(oai1.length, 1, 'Fallback openai span must not be suppressed by ESM isPatched(): ' + names1);
+
+    // 2. Without preloading, a CJS app started with --import patches CJS CallbackManager and still deduplicates.
+    const countBefore = c.spans().length;
+    const { result: normal } = await runScript('lcoai', cjsCode, {
+      ext: 'cjs',
+      nodeArgs: ['--import', '@flashcat/genai-otel/register'],
+      env: { ...env, OTEL_SERVICE_NAME: 'x', OTEL_METRICS_EXPORTER: 'none', OPENAI_BASE_URL: openai.url },
+    });
+    assert.equal(normal.out, '您的订单已发货');
+    assert.equal(inst(normal.d, 'langchain').status, 'installed');
+    const spans2 = c.spans().slice(countBefore);
+    const names2 = spans2.map((s) => s.scope + ':' + s.name).join(',');
+    const lc2 = spans2.filter((s) => s.scope.includes('openinference-instrumentation-langchain') && s.attrs['openinference.span.kind'] === 'LLM');
+    const oai2 = spans2.filter((s) => s.scope.includes('openinference-instrumentation-openai'));
+    assert.equal(lc2.length, 1, names2);
+    assert.equal(oai2.length, 0, names2);
   }));
 
 test('A foreign shimmer wrapper reports skipped_conflict by default, and prefer=flashcat installs instrumentation anyway', async () => {

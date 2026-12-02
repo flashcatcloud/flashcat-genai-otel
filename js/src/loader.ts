@@ -291,7 +291,7 @@ export function load(opts: LoadOptions): InstrumentationItem[] {
       if (typeof inst.isEnabled === 'function' && !inst.isEnabled()) inst.enable();
       if (choice.augment) {
         try {
-          choice.augment(inst, loaded, mod);
+          choice.augment(inst, loaded, mod, bases);
         } catch {
           // Continue using the base instrumentation if augmentation fails.
         }

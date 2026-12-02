@@ -8,11 +8,13 @@
  */
 
 import { realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
 import { resolveEsmEntry } from './loader';
 import { log } from './log';
 import { boot } from './register-common';
+import { localRequire } from './req';
 import { state } from './state';
 
 boot();
@@ -37,6 +39,7 @@ for (const [lib, specifier] of isMainThread ? ESM_MANUAL : []) {
   try {
     const mod = await import(specifier);
     rec.inst.manuallyInstrument(mod);
+    rec.esmMod = mod;
   } catch (e) {
     log.warn(`${lib} 的 ESM 补丁没有打上（OpenInference manuallyInstrument）：${(e as Error)?.message}`);
   }
@@ -77,10 +80,29 @@ function esmImportTarget(specifier: string): string {
   return appUrl;
 }
 
+/**
+ * Check whether bundled @opentelemetry/instrumentation-openai-agents uses the same import-in-the-middle copy as
+ * the @opentelemetry/instrumentation/hook.mjs loader registered in boot(). Only when npm/pnpm splits them into
+ * two copies does the loader miss ESM imports of @openai/agents.
+ */
+function hasSharedOpenAIAgentsEsmHook(): boolean {
+  try {
+    const hookReq = createRequire(realpathSync(fileURLToPath(import.meta.resolve('@opentelemetry/instrumentation/hook.mjs'))));
+    const hookIitm = realpathSync(hookReq.resolve('import-in-the-middle'));
+    const agentsInstReq = createRequire(realpathSync(localRequire.resolve('@opentelemetry/instrumentation-openai-agents')));
+    const agentsOtelReq = createRequire(realpathSync(agentsInstReq.resolve('@opentelemetry/instrumentation')));
+    const agentsIitm = realpathSync(agentsOtelReq.resolve('import-in-the-middle'));
+    return hookIitm === agentsIitm;
+  } catch {
+    return false;
+  }
+}
+
 if (isMainThread) {
   const rec = state().instances['openai-agents'];
-  if (rec?.source === 'upstream' && typeof rec.inst?.getModuleDefinitions === 'function') {
+  if (rec?.source === 'upstream' && typeof rec.inst?.getModuleDefinitions === 'function' && !hasSharedOpenAIAgentsEsmHook()) {
     const specifier = '@openai/agents';
+    const beforeSigterm = new Set(process.listeners('SIGTERM'));
     try {
       const mod: any = await import(esmImportTarget(specifier));
       if (!mod?.Runner?.prototype?.run?.__wrapped) {
@@ -90,6 +112,12 @@ if (isMainThread) {
       }
     } catch (e) {
       log.warn(`openai-agents 的 ESM 补丁没有打上：${(e as Error)?.message}`);
+    } finally {
+      // @openai/agents installs its own SIGTERM listener that yields when another listener is present;
+      // mark it so Flashcat's exit hook still shuts down and terminates when no user listener exists.
+      for (const fn of process.listeners('SIGTERM')) {
+        if (!beforeSigterm.has(fn)) state().ignoredSigtermListeners.add(fn);
+      }
     }
   }
 }

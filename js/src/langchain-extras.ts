@@ -16,20 +16,59 @@
  * openai span is their only record.
  */
 
+import { createRequire } from 'node:module';
+import * as path from 'node:path';
 import { context as otelContext } from '@opentelemetry/api';
 import { suppressTracing } from '@opentelemetry/core';
 import { InstrumentationBase, InstrumentationNodeModuleDefinition, isWrapped } from '@opentelemetry/instrumentation';
+import { localRequire } from './req';
 import { state } from './state';
 import { VERSION } from './version';
 
 export const LANGCHAIN_OPENAI_SCOPE = 'flashcat.instrumentation.langchain-openai';
 const METHOD = 'completionWithRetry';
+const LC_OPENAI_PKG = '@langchain/openai';
+const LC_MANAGER_SPECIFIER = '@langchain/core/callbacks/manager';
+
+function isCallbackManagerPatched(cmMod: any): boolean {
+  const cm = cmMod?.CallbackManager;
+  if (!cm) return false;
+  return (typeof cm._configureSync === 'function' && isWrapped(cm._configureSync)) || (typeof cm.configure === 'function' && isWrapped(cm.configure));
+}
+
+function resolveFrom(specifier: string, bases: string[]): string | undefined {
+  for (const base of bases) {
+    try {
+      return createRequire(path.join(base, '__flashcat_genai_otel__.js')).resolve(specifier);
+    } catch {
+      // Keep searching.
+    }
+  }
+  return undefined;
+}
+
+function cjsExports(resolved: string | undefined): any | undefined {
+  if (!resolved) return undefined;
+  const m = localRequire.cache[resolved];
+  return m && m.loaded ? m.exports : undefined;
+}
+
+function exportsContainProto(mod: any, proto: unknown): boolean {
+  for (const key of Object.keys(mod ?? {})) {
+    try {
+      if (mod[key]?.prototype === proto) return true;
+    } catch {
+      // Ignore throwing getters on unrelated exports.
+    }
+  }
+  return false;
+}
 
 export class LangChainOpenAIDedupe extends InstrumentationBase {
   private readonly patched = new Set<any>();
-  private readonly shouldSuppress: () => boolean;
+  private readonly shouldSuppress: (proto: any) => boolean;
 
-  constructor(shouldSuppress: () => boolean = () => true, config: Record<string, unknown> = {}) {
+  constructor(shouldSuppress: (proto: any) => boolean = () => true, config: Record<string, unknown> = {}) {
     super(LANGCHAIN_OPENAI_SCOPE, VERSION, config);
     this.shouldSuppress = shouldSuppress;
   }
@@ -37,7 +76,7 @@ export class LangChainOpenAIDedupe extends InstrumentationBase {
   protected init() {
     return [
       new InstrumentationNodeModuleDefinition(
-        '@langchain/openai',
+        LC_OPENAI_PKG,
         ['*'],
         (mod: any) => {
           this.manuallyInstrument(mod);
@@ -62,7 +101,7 @@ export class LangChainOpenAIDedupe extends InstrumentationBase {
       const shouldSuppress = this.shouldSuppress;
       this._wrap(proto, METHOD, (original: (...a: any[]) => any) =>
         function suppressedCompletion(this: unknown, ...args: any[]) {
-          if (!shouldSuppress()) return original.apply(this, args);
+          if (!shouldSuppress(proto)) return original.apply(this, args);
           return otelContext.with(suppressTracing(otelContext.active()), () => original.apply(this, args));
         },
       );
@@ -83,12 +122,12 @@ export class LangChainOpenAIDedupe extends InstrumentationBase {
 
 /**
  * Install the dedupe next to LangChain instrumentation.
- * Only suppress openai spans when OpenInference LangChain instrumentation has actually patched CallbackManager.
- * When `@langchain/core` was loaded before init and `isPatched` is unavailable, skip installing the dedupe so
- * fallback openai spans are never suppressed.
+ * Verify the CallbackManager belonging to the same module format (CJS vs ESM) as the calling `@langchain/openai`
+ * class: OpenInference's `mod.isPatched()` is a process-wide boolean that ESM `manuallyInstrument()` can flip
+ * even when the CJS CallbackManager was pre-loaded and never patched.
  */
-export function augmentLangChain(_inst?: unknown, loaded = false, mod?: any): boolean {
-  const isPatched =
+export function augmentLangChain(_inst?: unknown, loaded = false, mod?: any, bases: string[] = [process.cwd()]): boolean {
+  const globalIsPatched =
     typeof mod?.isPatched === 'function'
       ? () => {
           try {
@@ -98,7 +137,41 @@ export function augmentLangChain(_inst?: unknown, loaded = false, mod?: any): bo
           }
         }
       : undefined;
-  if (loaded && !isPatched) return false;
-  state().instances['langchain-openai'] = { source: 'flashcat', inst: new LangChainOpenAIDedupe(isPatched) };
+  if (loaded && !globalIsPatched) return false;
+
+  const cjsProtoCache = new WeakMap<object, boolean>();
+  const resolveCjsOpenAiPath = () => resolveFrom(LC_OPENAI_PKG, bases);
+  const isCjsProto = (proto: any): boolean => {
+    if (!proto || typeof proto !== 'object') return false;
+    const cached = cjsProtoCache.get(proto);
+    if (cached !== undefined) return cached;
+    const cjsMod = cjsExports(resolveCjsOpenAiPath());
+    const hit = Boolean(cjsMod && exportsContainProto(cjsMod, proto));
+    cjsProtoCache.set(proto, hit);
+    return hit;
+  };
+
+  const shouldSuppress = (proto: any): boolean => {
+    if (isCjsProto(proto)) {
+      const cjsOpenAiPath = resolveCjsOpenAiPath();
+      let cmPath: string | undefined;
+      if (cjsOpenAiPath) {
+        try {
+          cmPath = createRequire(cjsOpenAiPath).resolve(LC_MANAGER_SPECIFIER);
+        } catch {
+          // Fall back to resolving from application bases.
+        }
+      }
+      cmPath ??= resolveFrom(LC_MANAGER_SPECIFIER, bases);
+      return isCallbackManagerPatched(cjsExports(cmPath));
+    }
+    const esmMod = state().instances['langchain']?.esmMod;
+    if (esmMod) return isCallbackManagerPatched(esmMod);
+    const cjsCm = cjsExports(resolveFrom(LC_MANAGER_SPECIFIER, bases));
+    if (!cjsCm && globalIsPatched) return globalIsPatched();
+    return false;
+  };
+
+  state().instances['langchain-openai'] = { source: 'flashcat', inst: new LangChainOpenAIDedupe(shouldSuppress) };
   return true;
 }
