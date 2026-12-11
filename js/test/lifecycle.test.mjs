@@ -71,6 +71,56 @@ console.log('READY');
   }
 });
 
+test('SIGTERM terminates by default under --import when register preloads @openai/agents', async () => {
+  const c = await startCollector();
+  try {
+    const code = `
+import * as otel from '@flashcat/genai-otel';
+otel.trace('agents7-sigterm', () => {});
+setInterval(() => {}, 1000);
+console.log('READY');
+`;
+    const r = await runScript('agents7', code, {
+      nodeArgs: ['--import', '@flashcat/genai-otel/register'],
+      env: { OTEL_SERVICE_NAME: 'x', OTEL_METRICS_EXPORTER: 'none', FLASHCAT_ENDPOINT: c.url + '/v1/traces', FLASHCAT_API_KEY: 'k:s' },
+      signal: 'SIGTERM',
+      expectExit: (code, sig) => sig === 'SIGTERM',
+      timeoutMs: 10_000,
+    });
+    assert.equal(r.signal, 'SIGTERM', 'Process must not deadlock between Flashcat and @openai/agents SIGTERM handlers');
+    assert.ok(c.spans().some((s) => s.name === 'agents7-sigterm'), 'The SDK flushed before exit');
+  } finally {
+    await c.close();
+  }
+});
+
+test('With a user SIGTERM listener under --import when register preloads @openai/agents, the listener controls exit', async () => {
+  const c = await startCollector();
+  try {
+    const code = `
+import * as otel from '@flashcat/genai-otel';
+otel.trace('agents7-user-handler', () => {});
+const t = setInterval(() => {}, 1000);
+process.on('SIGTERM', () => {
+  console.log('USER_HANDLER');
+  setTimeout(() => { clearInterval(t); process.exitCode = 7; }, 300);
+});
+console.log('READY');
+`;
+    const r = await runScript('agents7', code, {
+      nodeArgs: ['--import', '@flashcat/genai-otel/register'],
+      env: { OTEL_SERVICE_NAME: 'x', OTEL_METRICS_EXPORTER: 'none', FLASHCAT_ENDPOINT: c.url + '/v1/traces', FLASHCAT_API_KEY: 'k:s' },
+      signal: 'SIGTERM',
+      expectExit: 7,
+      timeoutMs: 10_000,
+    });
+    assert.match(r.stdout, /USER_HANDLER/);
+    assert.ok(await waitFor(() => c.spans().some((s) => s.name === 'agents7-user-handler')));
+  } finally {
+    await c.close();
+  }
+});
+
 // ---- Shutdown deadline (contract §3 and §9): bound exit time for unreachable endpoints and count deadline drops ----
 
 // Generate traces and metrics so both pipelines hit the unreachable endpoint and share the same deadline.

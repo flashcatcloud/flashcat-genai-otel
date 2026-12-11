@@ -62,7 +62,9 @@ export interface SharedState {
   /** Causes already logged at WARN. Log each once across both ESM and CJS builds (contract §8). */
   warned: Set<string>;
   /** Installed instrumentation instances by lib, used by the ESM fallback in register. */
-  instances: Record<string, { source: string; inst: any }>;
+  instances: Record<string, { source: string; inst: any; esmMod?: any }>;
+  /** Framework-owned SIGTERM listeners registered while register.ts eagerly imports a library (such as @openai/agents). */
+  ignoredSigtermListeners: Set<(...args: any[]) => void>;
 }
 
 const KEY = Symbol.for('flashcat.genai.state');
@@ -88,6 +90,7 @@ export function state(): SharedState {
       inflight: new Set(),
       warned: new Set(),
       instances: {},
+      ignoredSigtermListeners: new Set(),
     };
     Object.defineProperty(g, KEY, { value: s, enumerable: false, configurable: true, writable: false });
   }

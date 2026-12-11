@@ -331,8 +331,11 @@ function installExitHooks(): void {
   });
   const onTerm = () => {
     const cur = state();
-    if (process.listenerCount('SIGTERM') === 1) {
+    const isIgnored = (fn: (...args: any[]) => void) => fn === onTerm || cur.ignoredSigtermListeners.has(fn);
+    if (process.listeners('SIGTERM').every(isIgnored)) {
       void shutdown(cur.shutdownTimeoutMs).finally(() => {
+        if (!process.listeners('SIGTERM').every(isIgnored)) return;
+        for (const fn of cur.ignoredSigtermListeners) process.removeListener('SIGTERM', fn);
         process.removeListener('SIGTERM', onTerm);
         process.kill(process.pid, 'SIGTERM');
       });
