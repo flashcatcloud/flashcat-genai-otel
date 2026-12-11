@@ -8,6 +8,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/flashcatcloud/flashcat-genai-otel/go/internal/expctx"
 )
 
 func TestSessionAttributesOnEverySpanInScope(t *testing.T) {
@@ -88,5 +90,52 @@ func TestOrphanInferenceSpans(t *testing.T) {
 	e.End()
 	if got := global.orphans.Load() - before; got != 2 {
 		t.Fatalf("orphans = %d, want 2", got)
+	}
+}
+
+func TestExperimentMarksWrittenAndInherited(t *testing.T) {
+	rec := useRecorder(t, false)
+	tr := otel.Tracer("other.lib")
+	_, outer := tr.Start(context.Background(), "outer")
+	outer.End()
+	ctx := expctx.With(context.Background(), "12", "it_000000000001")
+	rctx, root := tr.Start(ctx, "root")
+	_, child := tr.Start(rctx, "child")
+	child.End()
+	root.End()
+	_, own := tr.Start(ctx, "own", trace.WithAttributes(attribute.String("flashcat.experiment.id", "99")))
+	own.End()
+	// Only the experiment ID (summary evaluators run with an empty item key).
+	_, onlyExp := tr.Start(expctx.With(context.Background(), "12", ""), "only-exp")
+	onlyExp.End()
+	// Inherited from an in-process parent that carries the marks, without the private context key.
+	_, p := tr.Start(context.Background(), "p", trace.WithAttributes(attribute.String("flashcat.experiment.id", "7"),
+		attribute.String("flashcat.dataset.item_id", "it_x")))
+	_, c := tr.Start(trace.ContextWithSpan(context.Background(), p), "c")
+	c.End()
+	// A remote parent with only a SpanContext cannot supply the marks.
+	_, r := tr.Start(trace.ContextWithRemoteSpanContext(context.Background(), p.SpanContext()), "remote-child")
+	r.End()
+	p.End()
+
+	get := func(name, key string) string { return attrMap(spanByName(t, rec, name))[key].Emit() }
+	for _, name := range []string{"root", "child"} {
+		if get(name, "flashcat.experiment.id") != "12" || get(name, "flashcat.dataset.item_id") != "it_000000000001" {
+			t.Fatalf("%s: %v", name, attrMap(spanByName(t, rec, name)))
+		}
+	}
+	if get("own", "flashcat.experiment.id") != "99" || get("own", "flashcat.dataset.item_id") != "it_000000000001" {
+		t.Fatalf("own: %v", attrMap(spanByName(t, rec, "own")))
+	}
+	if get("only-exp", "flashcat.experiment.id") != "12" || get("only-exp", "flashcat.dataset.item_id") != "" {
+		t.Fatalf("only-exp: %v", attrMap(spanByName(t, rec, "only-exp")))
+	}
+	if get("c", "flashcat.experiment.id") != "7" || get("c", "flashcat.dataset.item_id") != "it_x" {
+		t.Fatalf("c: %v", attrMap(spanByName(t, rec, "c")))
+	}
+	for _, name := range []string{"outer", "remote-child"} {
+		if get(name, "flashcat.experiment.id") != "" || get(name, "flashcat.dataset.item_id") != "" {
+			t.Fatalf("%s must carry no marks: %v", name, attrMap(spanByName(t, rec, name)))
+		}
 	}
 }

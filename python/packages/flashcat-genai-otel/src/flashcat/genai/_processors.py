@@ -19,6 +19,11 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 CONV_KEY = otel_context.create_key("flashcat.conversation_id")
 USER_KEY = otel_context.create_key("flashcat.user_id")
 TAGS_KEY = otel_context.create_key("flashcat.tags")
+# Experiment marks (contract §11), set only by the experiment runner (flashcat.genai.experiments).
+EXPERIMENT_KEY = otel_context.create_key("flashcat.experiment_id")
+ITEM_KEY = otel_context.create_key("flashcat.dataset_item_id")
+EXPERIMENT_ATTR = "flashcat.experiment.id"
+ITEM_ATTR = "flashcat.dataset.item_id"
 
 TRUNCATED_ATTR = "flashcat.content_truncated"
 ROOT_ATTR = "flashcat.genai.root"
@@ -120,13 +125,14 @@ class GenAIAncestry:
 
 
 class ContextEnricher(SpanProcessor):
-    """Write the conversation ID, user ID, and tags to every new span in the session (contract §5).
+    """Write the conversation ID, user ID, and tags to every new span in the session (contract §5), and the experiment marks to every new span in an experiment record (§11).
 
     Enrich spans at start even if gen_ai.operation.name is absent, as can happen with model SDK built-in instrumentation.
     Children also inherit session attributes from their in-process parents.
     Count orphan inference spans (orphan_inference_spans) to flag where decorators may be needed.
     Count inference spans under semantic API llm or embedding spans (nested_inference_spans, contract §4.1).
     Set the AI root marker for spans that qualify as GenAI at start (contract §5.1).
+    In scenarios B and C, write the configured service version and VCS revision on every span (contract §2).
     MaskingWrapper adds the marker at export time for spans that qualify based on their final attributes.
     Use constant-time reads and writes without serialization.
     """
@@ -136,19 +142,31 @@ class ContextEnricher(SpanProcessor):
         self.nested = Counter()
         self._nested_warned = False
         self.ancestry = GenAIAncestry()
+        # Attributes written on every span at start: service.version and vcs.ref.head.revision in scenarios B and C.
+        self.span_attributes: dict[str, str] = {}
 
     def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:
         try:
             attrs = span.attributes or {}
+            try:
+                for k, v in self.span_attributes.items():
+                    if k not in attrs:
+                        span.set_attribute(k, v)
+            except Exception:  # noqa: BLE001  Only the version attributes are lost, not the session attributes.
+                pass
             ctx = parent_context if parent_context is not None else otel_context.get_current()
             conv = otel_context.get_value(CONV_KEY, ctx)
             user = otel_context.get_value(USER_KEY, ctx)
             tags = dict(otel_context.get_value(TAGS_KEY, ctx) or {})
-            # Inherit session attributes from the local parent. Context values take precedence.
+            exp = otel_context.get_value(EXPERIMENT_KEY, ctx)
+            item = otel_context.get_value(ITEM_KEY, ctx)
+            # Inherit session attributes and experiment marks from the local parent. Context values take precedence.
             parent_attrs = getattr(trace_api.get_current_span(ctx), "attributes", None)
             if parent_attrs:
                 conv = conv or parent_attrs.get("gen_ai.conversation.id")
                 user = user or parent_attrs.get("user.id")
+                exp = exp or parent_attrs.get(EXPERIMENT_ATTR)
+                item = item or parent_attrs.get(ITEM_ATTR)
                 for k, v in parent_attrs.items():
                     if k.startswith(TAG_PREFIX):
                         tags.setdefault(k[len(TAG_PREFIX) :], v)
@@ -158,6 +176,10 @@ class ContextEnricher(SpanProcessor):
                 span.set_attribute("user.id", str(user))
             for k, v in tags.items():
                 span.set_attribute(f"{TAG_PREFIX}{k}", str(v))
+            if exp and EXPERIMENT_ATTR not in attrs:
+                span.set_attribute(EXPERIMENT_ATTR, str(exp))
+            if item and ITEM_ATTR not in attrs:
+                span.set_attribute(ITEM_ATTR, str(item))
             # Add GenAI tool-call attributes to built-in MCP 2.x client spans (MCP send tools/call {name}) that only set mcp.method.name.
             if attrs.get("mcp.method.name") == "tools/call" and "gen_ai.operation.name" not in attrs:
                 extra = {"gen_ai.operation.name": "execute_tool"}
@@ -282,6 +304,27 @@ def _truncate_utf8(s: str, limit: int) -> tuple[str, bool]:
     return b[:limit].decode("utf-8", errors="ignore"), True
 
 
+def content_rules(cfg: MaskingConfig) -> list:
+    """Build the L2 rules as (name, apply) pairs, apply taking and returning a string. Shared by spans and scores."""
+    rules = []
+    for name, pattern, repl in list(cfg.content_patterns) + list(cfg.extra_patterns):
+        if pattern == _EMAIL_PATTERN:
+            rules.append((name, lambda s, _r=repl: replace_emails(s, _r)))
+            continue
+        compiled = re.compile(pattern)
+        _probe_timeout(compiled)
+        rules.append((name, lambda s, _rx=compiled, _r=repl: _rx.sub(_r, s)))
+    return rules
+
+
+def mask_content(value: str, rules: list, scan_limit: int) -> str:
+    """Apply the L2 rules to the first scan_limit characters of a content value; the rest is left as is."""
+    head, tail = value[:scan_limit], value[scan_limit:]
+    for _, apply in rules:
+        head = apply(head)
+    return head + tail
+
+
 class MaskingWrapper(SpanProcessor):
     """Wrap BatchSpanProcessor and pass it a modified span copy from on_end, following Logfire's MainSpanProcessorWrapper.
 
@@ -293,14 +336,7 @@ class MaskingWrapper(SpanProcessor):
         self._cfg = cfg
         self._content = content_enabled
         self._ancestry = ancestry
-        self._rules = []  # (name, apply) pairs, with apply taking and returning a string.
-        for name, pattern, repl in list(cfg.content_patterns) + list(cfg.extra_patterns):
-            if pattern == _EMAIL_PATTERN:
-                self._rules.append((name, lambda s, _r=repl: replace_emails(s, _r)))
-                continue
-            compiled = re.compile(pattern)
-            _probe_timeout(compiled)
-            self._rules.append((name, lambda s, _rx=compiled, _r=repl: _rx.sub(_r, s)))
+        self._rules = content_rules(cfg)  # (name, apply) pairs, with apply taking and returning a string.
         self.masked = Counter()
         self.truncated = Counter()
 
@@ -325,17 +361,16 @@ class MaskingWrapper(SpanProcessor):
             extra[ROOT_ATTR] = not self._ancestry.has(sc.span_id if sc is not None else None)
         changed: dict = {}
         truncated = False
+        # Experiment spans always carry the sample input and task output (contract §11), so mask them even with capture off.
+        content = self._content or attrs.get("flashcat.span.kind") == "experiment"
         for k, v in attrs.items():
             if not isinstance(v, str):
                 continue
             nv = v
             if self._cfg.key_masking and _SENSITIVE_KEY.search(k):
                 nv = "[REDACTED]"
-            elif self._content and k in CONTENT_KEYS:
-                head, tail = nv[: self._cfg.scan_limit_bytes], nv[self._cfg.scan_limit_bytes :]
-                for _, apply in self._rules:
-                    head = apply(head)
-                nv = head + tail
+            elif content and k in CONTENT_KEYS:
+                nv = mask_content(nv, self._rules, self._cfg.scan_limit_bytes)
             nv, cut = _truncate_utf8(nv, self._cfg.truncate_bytes)
             truncated = truncated or cut
             if nv != v:

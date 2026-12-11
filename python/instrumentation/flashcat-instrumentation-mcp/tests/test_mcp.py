@@ -114,3 +114,52 @@ def test_uninstrument_restores_methods():
     assert ClientSession.call_tool is not before[0]
     inst.uninstrument()
     assert (ClientSession.call_tool, Server.call_tool) == before
+
+
+def test_serialize_reports_length_before_truncation():
+    from flashcat.instrumentation.mcp import _serialize
+
+    assert _serialize("a" * 32768) == ("a" * 32768, None)
+    text, original = _serialize("a" * 32769)
+    assert original == 32769 and text == "a" * 32768 + "…[truncated]"
+    assert _serialize("汉" * 100_000)[1] == 100_000
+    rows = {"rows": [{"id": i, "name": "订单%05d" % i, "status": "shipped"} for i in range(2500)]}
+    assert _serialize(rows)[1] == len(json.dumps(rows, ensure_ascii=False))
+
+
+async def test_truncated_arguments_and_result(exporter):
+    from mcp.server.fastmcp import FastMCP
+
+    app = FastMCP("docs")
+
+    @app.tool()
+    def fetch(text: str) -> str:
+        """Return a long document."""
+        return "长" * 50_000
+
+    @app.tool()
+    def ping(text: str) -> str:
+        """Return a short answer."""
+        return "pong"
+
+    result = await _call(app, "fetch", {"text": "x" * 40_000})
+    await _call(app, "ping", {"text": "hi"})
+    args_len = len(json.dumps({"text": "x" * 40_000}, ensure_ascii=False))
+    # Computed independently of the instrumentation: the structured result serialized as JSON, else the text blocks.
+    if result.structuredContent is not None:
+        result_len = len(json.dumps(result.structuredContent, ensure_ascii=False))
+    else:
+        result_len = len("\n".join(b.text for b in result.content))
+    assert result_len in (50_000, len(json.dumps({"result": "长" * 50_000}, ensure_ascii=False)))
+    fetch_spans = [s for s in exporter.get_finished_spans() if s.name == "tools/call fetch"]
+    assert len(fetch_spans) == 2
+    for s in fetch_spans:
+        a = s.attributes
+        assert a["flashcat.content.input_chars"] == args_len
+        assert a["flashcat.content.output_chars"] == result_len
+        assert a["flashcat.content_truncated"] is True
+        assert a["gen_ai.tool.call.result"].endswith("…[truncated]") and len(a["gen_ai.tool.call.result"]) == 32768 + 12
+    ping_spans = [s for s in exporter.get_finished_spans() if s.name == "tools/call ping"]
+    assert len(ping_spans) == 2
+    for s in ping_spans:
+        assert not {"flashcat.content.input_chars", "flashcat.content.output_chars", "flashcat.content_truncated"} & set(s.attributes)
