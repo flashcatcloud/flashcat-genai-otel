@@ -1,19 +1,19 @@
 # flashcat-hook
 
-Send Claude Code, Codex, and Cursor sessions to Flashcat for AI agent observability. At the end of each turn, a hook reads the coding tool's local session transcript (or hook events for Cursor), creates spans using OTel GenAI semantic conventions, and sends them to the Flashcat ingest gateway over OTLP. The standalone binary runs without Node.js or Python.
+Send Claude Code, Codex, Cursor, Antigravity (agy), and DeepSeek Harness (dsh) sessions to Flashcat for AI agent observability. At the end of each turn, a hook reads the coding tool's local session transcript (or hook events for Cursor, or the session log for DeepSeek Harness), creates spans using OTel GenAI semantic conventions, and sends them to the Flashcat ingest gateway over OTLP. The standalone binary runs without Node.js or Python.
 
-> The Claude Code, Codex, and Cursor parsers are currently integrated. Cursor capture is limited to agents running in the local IDE or CLI because cloud and background agents skip user hooks.
+> The Claude Code, Codex, Cursor, Antigravity, and DeepSeek Harness parsers are currently integrated. Cursor capture is limited to agents running in the local IDE or CLI because cloud and background agents skip user hooks. Antigravity subagents run as separate conversations; their steps are nested under the parent's `invoke_subagent` call, and only the part that finishes before the parent's next prompt is captured. DeepSeek Harness runs hooks only through its experimental `hooks-claude-code` plugin, which you install and mount in your dsh profile (see below); dsh background subagents are captured up to the end of the parent turn.
 
 ## Installation
 
-Copy the installation command from “Connect Claude Code / Codex / Cursor” on the onboarding page. It looks like this.
+Copy the installation command from “Connect Claude Code, Codex, and other coding tools” on the onboarding page. It looks like this.
 
 ```bash
 curl -fsSL https://github.com/flashcatcloud/flashcat-genai-otel/releases/download/hook-v<version>/install.sh | sh -s -- \
   claude --endpoint https://<gateway>/v1/traces --key <keyID:secret> --app coding-<name>
 ```
 
-- The first argument selects the tool, `claude`, `codex`, or `cursor`. All three tools can share an application and are distinguished by `agent_name`.
+- The first argument selects the tool, `claude`, `codex`, `cursor`, `agy`, or `dsh`. All tools can share an application and are distinguished by `agent_name` (`agy` reports as `antigravity`, `dsh` as `deepseek-harness`).
 - `--content none|no_tool_content|full` sets the content level. The default is `none` (see below).
 - `--user <email>` sets the user identifier. If omitted, it defaults to `git config user.email` (the signed-in email for Cursor).
 - `--base-url <url>` sets the **unversioned base URL** for downloads. The script appends `/hook-v<version>/`. For networks in China or internal networks, an administrator can configure this in settings and the onboarding page will include it automatically.
@@ -36,6 +36,24 @@ If you already have the binary, run `flashcat-hook install claude --endpoint ...
 | Claude Code | Restart Claude Code. Only newly opened sessions load the new hooks |
 | Codex | Run `/hooks` in Codex and trust the Flashcat hook. **Trust the hook again after upgrading flashcat-hook.** `codex exec` silently skips untrusted hooks |
 | Cursor | Cursor watches `~/.cursor/hooks.json` and reloads it automatically. If the hook fails to load, quit Cursor completely and reopen it |
+| Antigravity | Restart agy. The Antigravity app and IDE read the same `~/.gemini/config/hooks.json`, so reopening them is enough. Run `/hooks` in agy to confirm the `flashcat` Stop hook is loaded |
+| DeepSeek Harness | Install the hook bridge into each profile you use and mount it, then restart dsh (installation prints both steps with your paths; `web` below is an example profile) |
+
+For DeepSeek Harness, `install dsh` writes `${DSH_HOME:-~/.dsh}/hooks.json`. dsh reads it only through the experimental `@deepseek-ai/dsh-hooks-claude-code` plugin:
+
+```bash
+dsh plugin --profile web add @deepseek-ai/dsh-hooks-claude-code @deepseek-ai/dsh-hook-protocol
+```
+
+Then append this to `~/.dsh/profiles/web/cordis.patch.yml`, keeping what is already there. If the profile already mounts `hooks-claude-code`, point its `configPath` at this file instead.
+
+```yaml
+- insert:
+    - id: hooks-claude-code
+      name: '@deepseek-ai/dsh-hooks-claude-code'
+      config:
+        configPath: /Users/<you>/.dsh/hooks.json
+```
 
 ## Installation changes
 
@@ -45,6 +63,8 @@ If you already have the binary, run `flashcat-hook install claude --endpoint ...
 | `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` | Appends a `<absolute path to binary> hook claude` entry **to the end** of each of the `hooks.Stop` and `hooks.SessionEnd` arrays |
 | `${CODEX_HOME:-~/.codex}/hooks.json` | Appends a `... hook codex` entry to `hooks.Stop`. It leaves `config.toml` intact |
 | `~/.cursor/hooks.json` | Appends a `{"command": "... hook cursor"}` entry to each of `beforeSubmitPrompt`, `afterAgentResponse`, `postToolUse`, `postToolUseFailure`, `subagentStop`, `stop`, and `sessionEnd`. If the file is missing, it creates it with `"version": 1` |
+| `~/.gemini/config/hooks.json` | Adds a hook named `flashcat` with one `Stop` entry `{"type": "command", "command": "... hook agy", "timeout": 10}`. Other named hooks are left intact |
+| `${DSH_HOME:-~/.dsh}/hooks.json` | Appends a `... hook dsh` entry with a 10-second timeout to `hooks.Stop` (Claude Code format). With a custom `DSH_HOME`, the command also passes `--dsh-home <dir>`, because dsh hides `DSH_*` variables from hooks. Installation does not touch dsh profiles |
 
 - Installation appends entries to the original file, preserving its formatting and existing hooks in their original order. Codex tracks trust by array position. Before editing, installation copies the original file to `<file>.bak-<YYYYmmddHHMMSS>`.
 - If the file is a symbolic link (for example, when managed by a dotfiles setup), installation edits the target and preserves the link.
@@ -98,12 +118,13 @@ Each turn produces one trace. Under the root span `invoke_agent claude-code` are
 1. **Start with `flashcat-hook status`.** Check whether the hook is registered, the configuration is complete, and the last export succeeded.
 2. **The connectivity test fails.** `flashcat-hook test` prints the HTTP status code and reason. For 401 or 403, check the key. For connection failures, check the endpoint and network (proxy or internal network).
 3. **The turn ended but no data appeared in Flashcat.**
-   - Look for the invocation in `hook.log`. A missing entry means the tool skipped the hook. Restart Claude Code or fully restart Cursor. In Codex, use `/hooks` to trust the hook, and do so again after an upgrade. `codex exec` silently skips untrusted hooks.
+   - Look for the invocation in `hook.log`. A missing entry means the tool skipped the hook. Restart Claude Code, agy, or dsh, or fully restart Cursor. In agy, `/hooks` lists the loaded hooks. In dsh, check that the profile you launch mounts `hooks-claude-code` with this `configPath`. In Codex, use `/hooks` to trust the hook, and do so again after an upgrade. `codex exec` silently skips untrusted hooks.
    - If there is an entry with `turns=0`, the turn is still waiting for a background agent or contained no model call (for example, a local slash command).
    - If there is an `error=` field, follow the error message. An error starting with `send:` indicates a send failure and is retried automatically on the next invocation.
 4. **user_id is empty.** Set `git config --global user.email` or pass `--user` at installation time.
 5. **Temporarily disable export** with `export FLASHCAT_HOOK_DISABLED=1`. To remove the hook entirely, use `flashcat-hook uninstall <tool>`.
-6. **Windows.** The binary and `install.ps1` are available. Testing on a Windows machine is still pending. Paths containing spaces are quoted in the hook command. How the tools execute that command remains unverified.
+6. **DeepSeek Harness sandbox.** dsh runs hooks in its `workspace-write` sandbox, where `~/.local/state` may not be writable. The hook then keeps its state and `hook.log` under `$TMPDIR/flashcat-hook-<uid>/flashcat-hook/`, and `status` shows that directory. Under Linux bwrap that temp directory is discarded after each hook, so failed sends are not retried later.
+7. **Windows.** The binary and `install.ps1` are available. Testing on a Windows machine is still pending. Paths containing spaces are quoted in the hook command. How the tools execute that command remains unverified.
 
 ## Development
 
@@ -119,4 +140,4 @@ go run ./cmd/flashcat-hook export claude --transcript ~/.claude/projects/<projec
 sh scripts/release.sh 0.1.0
 ```
 
-When a `hook-vX.Y.Z` tag is pushed, `.github/workflows/hook-release.yml` runs `release.sh` and uploads the release assets. See [CONTRACT.md](CONTRACT.md) for data structures and parsing rules and [internal/claude/testdata/README.md](internal/claude/testdata/README.md) for how the Claude Code test data was masked.
+When a `hook-vX.Y.Z` tag is pushed, `.github/workflows/hook-release.yml` runs `release.sh` and uploads the release assets. See [CONTRACT.md](CONTRACT.md) for data structures and parsing rules and the `testdata/README.md` files under `internal/claude/`, `internal/antigravity/`, and `internal/deepseek/` for how the test data was masked or derived.

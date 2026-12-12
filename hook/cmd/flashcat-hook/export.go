@@ -12,8 +12,10 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/antigravity"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/claude"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/config"
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/deepseek"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/model"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/otlp"
 )
@@ -53,8 +55,13 @@ func cmdExport(args []string, stdout, stderr io.Writer) int {
 		sid = strings.TrimSuffix(filepath.Base(*transcript), filepath.Ext(*transcript))
 	}
 	parser := newParser()
-	if tool == "claude" {
-		parser = claude.NewBackfill() // whole transcript, not just the latest turn
+	switch tool { // whole transcript, not just the latest turn
+	case "claude":
+		parser = claude.NewBackfill()
+	case "agy":
+		parser = antigravity.NewBackfill()
+	case "dsh":
+		parser = deepseek.NewBackfill()
 	}
 	turns, err := collectAll(parser, model.HookEvent{
 		Tool:           toolOf(tool),
@@ -112,7 +119,7 @@ func finalEventName(tool string) string {
 	switch tool {
 	case "cursor":
 		return "sessionEnd"
-	case "codex":
+	case "codex", "agy", "dsh":
 		return "Stop"
 	}
 	return "SessionEnd"
