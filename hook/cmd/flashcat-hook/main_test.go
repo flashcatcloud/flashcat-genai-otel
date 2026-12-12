@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -1024,5 +1025,80 @@ func TestDshSandboxedStateDir(t *testing.T) {
 	os.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state")) // the hook moved it in-process
 	if code, out, _ := exec(t, "", "status"); code != 0 || !strings.Contains(out, sandboxed) || !strings.Contains(out, "dsh Stop") {
 		t.Fatalf("status: %s", out)
+	}
+}
+
+// A later Stop of a dsh session sends only its own turn (the parser keeps no
+// state), so it must not drop the pending event of an earlier failed Stop.
+func TestDshFailedStopReplayedAfterLaterStop(t *testing.T) {
+	home := sandbox(t)
+	c, srv := newCollector(t)
+	if code, out, errs := exec(t, "", "install", "dsh", "--endpoint", srv.URL+"/v1/traces", "--key", "kid_t:secret", "--app", "coding-test"); code != 0 {
+		t.Fatalf("install exit %d\n%s\n%s", code, out, errs)
+	}
+	b, err := os.ReadFile(filepath.Join("..", "..", "internal", "deepseek", "testdata", "turns.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(strings.TrimSpace(string(b)), "\n")
+	dir := filepath.Join(home, ".dsh", "sessions", "--work-demo--", "session-turns")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "session.v4.jsonl")
+	// The replay picks its turn by receive time: move the rows around the
+	// real clock, turn 1 before its Stop is received, the rest after.
+	envelope := regexp.MustCompile(`^(\{"type":"[^"]+","seq":\d+,"time":)\d+`)
+	retime := func(rows []string, first int64) string {
+		var sb strings.Builder
+		for i, r := range rows {
+			sb.WriteString(envelope.ReplaceAllString(r, fmt.Sprintf("${1}%d", first+int64(i))))
+		}
+		return sb.String()
+	}
+	payload := `{"session_id":"session-turns","transcript_path":"","hook_event_name":"Stop","stop_hook_active":false,"cwd":"/work/demo"}`
+	traceIDs := func(i int) []string {
+		var ids []string
+		td := c.traces[i]
+		for a := 0; a < td.ResourceSpans().Len(); a++ {
+			ss := td.ResourceSpans().At(a).ScopeSpans()
+			for b := 0; b < ss.Len(); b++ {
+				for k := 0; k < ss.At(b).Spans().Len(); k++ {
+					if sp := ss.At(b).Spans().At(k); sp.ParentSpanID().IsEmpty() {
+						ids = append(ids, sp.TraceID().String())
+					}
+				}
+			}
+		}
+		return ids
+	}
+
+	// Turn 1's Stop is running (the log ends at its hook/invoked); delivery fails.
+	part1 := lines[:20]
+	head := retime(part1, time.Now().UnixMilli()-100-int64(len(part1)))
+	os.WriteFile(logPath, []byte(head), 0o600)
+	c.status.Store(503)
+	exec(t, payload, "hook", "dsh")
+	store := state.Store{Dir: config.StateDir()}
+	if c.requests() != 2 || store.PendingCount() != 1 {
+		t.Fatalf("after the failed Stop: requests %d, pending %d", c.requests(), store.PendingCount())
+	}
+	lost := traceIDs(1)
+
+	// Turn 2 failed (no Stop) and turn 3 reached its Stop; delivery works again.
+	os.WriteFile(logPath, []byte(head+retime(lines[20:], time.Now().UnixMilli()+1)+"\n"), 0o600)
+	time.Sleep(100 * time.Millisecond)
+	c.status.Store(200)
+	exec(t, payload, "hook", "dsh")
+	delivered := map[string]bool{}
+	for i := 2; i < c.requests(); i++ {
+		if c.ok[i] {
+			for _, id := range traceIDs(i) {
+				delivered[id] = true
+			}
+		}
+	}
+	if len(lost) != 1 || !delivered[lost[0]] || len(delivered) != 3 || store.PendingCount() != 0 {
+		t.Fatalf("turn 1 delivered %v, traces %d, pending %d", len(lost) == 1 && delivered[lost[0]], len(delivered), store.PendingCount())
 	}
 }

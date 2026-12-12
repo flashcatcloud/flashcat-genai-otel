@@ -267,14 +267,25 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 		out.err = fmt.Errorf("save state: %w", err)
 	}
 
+	// The DeepSeek Harness parser keeps no state: a later Stop sends only its
+	// own turn, so a failed Stop keeps its own pending entry (replayed by its
+	// receive time) instead of the session's single one.
+	pendKey := key
+	switch {
+	case o.replay != nil:
+		pendKey = o.replay.Key
+	case tool == "dsh":
+		pendKey = fmt.Sprintf("%s@%d", key, now.UnixMilli())
+	}
+
 	// Pending entries change under the session lock, so a concurrent replay
 	// of the same session cannot interleave.
 	switch {
 	case sendErr != nil && o.replay != nil:
 		bumpPending(store, *o.replay)
 	case sendErr != nil:
-		pe := state.Pending{Tool: tool, Key: key, Received: now, Attempts: 1, Payload: raw}
-		if old, _ := store.LoadPending(tool, key); old != nil {
+		pe := state.Pending{Tool: tool, Key: pendKey, Received: now, Attempts: 1, Payload: raw}
+		if old, _ := store.LoadPending(tool, pendKey); old != nil {
 			pe.Attempts = old.Attempts + 1
 		}
 		if err := store.SavePending(pe); err != nil {
@@ -283,7 +294,7 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 	case o.replay != nil || len(res.Turns) > 0:
 		// Delivered, or a replay that has nothing left to send (a later event
 		// of the session already delivered it).
-		if err := store.RemovePending(tool, key); err != nil {
+		if err := store.RemovePending(tool, pendKey); err != nil {
 			out.err = errors.Join(out.err, fmt.Errorf("remove pending: %w", err))
 		}
 	}
