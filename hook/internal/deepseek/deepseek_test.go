@@ -292,6 +292,38 @@ func TestSubagentNested(t *testing.T) {
 	}
 }
 
+func TestParallelSubagentsLinkByName(t *testing.T) {
+	ev := func(typ, data string) event { return event{Type: typ, TimeMs: 1, Data: json.RawMessage(data)} }
+	result := func(call, name string) event {
+		meta := ""
+		if name != "" {
+			meta = `,"meta":{"kind":"activation","name":"` + name + `"}`
+		}
+		return ev("tool/result", `{"message":{"toolCallId":"`+call+`","content":[{"type":"text","text":"started"}]}`+meta+`}`)
+	}
+	events := []event{
+		// Parallel calls are all logged before either child exists.
+		ev("tool/call", `{"callId":"a","name":"subagent"}`),
+		ev("tool/call", `{"callId":"b","name":"subagent"}`),
+		ev("subagent/catalog", `{"childId":"child-a","name":"agent-1"}`),
+		ev("subagent/catalog", `{"childId":"child-b","name":"agent-2"}`),
+		result("a", "agent-1"),
+		result("b", "agent-2"),
+		// Without result meta, the catalog goes to the call logged before it.
+		ev("tool/call", `{"callId":"c","name":"subagent"}`),
+		ev("subagent/catalog", `{"childId":"child-c"}`),
+		result("c", ""),
+	}
+	w := (&builder{root: t.TempDir()}).walk(events, nil, time.UnixMilli(2))
+	got := map[string]string{}
+	for call, c := range w.children {
+		got[call] = c.ChildID
+	}
+	if len(got) != 3 || got["a"] != "child-a" || got["b"] != "child-b" || got["c"] != "child-c" {
+		t.Errorf("children %v", got)
+	}
+}
+
 func TestOnlyStop(t *testing.T) {
 	home := t.TempDir()
 	session(t, home, "bash-tool", -1)

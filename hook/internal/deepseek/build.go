@@ -151,6 +151,12 @@ type toolResultData struct {
 		Code   string `json:"code"`
 		Reason string `json:"reason"`
 	} `json:"error"`
+	// Meta of a subagent call's result: {kind: "activation", name}, the same
+	// name as the child's subagent/catalog.
+	Meta *struct {
+		Kind string `json:"kind"`
+		Name string `json:"name"`
+	} `json:"meta"`
 }
 
 type jobData struct {
@@ -260,6 +266,8 @@ type walker struct {
 	steps    []model.Step
 	tools    map[string]int // call id -> index in steps
 	children map[string]catalogData
+	catalogs []catalogLink     // subagent/catalog rows, in log order
+	agents   map[string]string // agent name -> call id whose result named it
 	lastCall string
 	input    []model.Message // new since the last model call
 	reqAt    time.Time       // when the next request was assembled
@@ -276,8 +284,14 @@ type compaction struct {
 	data  compactionData
 }
 
+// catalogLink is a subagent/catalog row and the tool/call logged before it.
+type catalogLink struct {
+	data  catalogData
+	after string
+}
+
 func (b *builder) walk(events []event, jobs map[string][2]int64, end time.Time) *walker {
-	w := &walker{b: b, jobs: jobs, tools: map[string]int{}, children: map[string]catalogData{}, compact: map[string]*compaction{}}
+	w := &walker{b: b, jobs: jobs, tools: map[string]int{}, children: map[string]catalogData{}, agents: map[string]string{}, compact: map[string]*compaction{}}
 	for _, e := range events {
 		w.event(e)
 	}
@@ -338,10 +352,8 @@ func (w *walker) event(e event) {
 		})
 	case "subagent/catalog":
 		var d catalogData
-		if json.Unmarshal(e.Data, &d) == nil && d.ChildID != "" && w.lastCall != "" {
-			if _, seen := w.children[w.lastCall]; !seen {
-				w.children[w.lastCall] = d
-			}
+		if json.Unmarshal(e.Data, &d) == nil && d.ChildID != "" {
+			w.catalogs = append(w.catalogs, catalogLink{data: d, after: w.lastCall})
 		}
 	case "tool/result":
 		w.toolResult(e)
@@ -471,6 +483,11 @@ func (w *walker) toolResult(e event) {
 	if !ok {
 		return // no matching call (e.g. TOOL_NOT_STARTED)
 	}
+	if d.Meta != nil && d.Meta.Kind == "activation" && d.Meta.Name != "" {
+		if _, dup := w.agents[d.Meta.Name]; !dup {
+			w.agents[d.Meta.Name] = id
+		}
+	}
 	s := &w.steps[i]
 	s.End = e.time()
 	if j, ok := w.jobs[id]; ok && !msTime(j[1]).Before(s.Start) {
@@ -540,6 +557,7 @@ func (w *walker) subagents(end time.Time) {
 	if w.b.depth >= maxDepth {
 		return
 	}
+	w.linkChildren()
 	for callID, cat := range w.children {
 		s := &w.steps[w.tools[callID]]
 		path := findLog(w.b.root, cat.ChildID, "")
@@ -599,6 +617,29 @@ func (w *walker) subagents(end time.Time) {
 		s.Tool.Subagent = sub
 		if sub.End.After(s.End) {
 			s.End = sub.End
+		}
+	}
+}
+
+// linkChildren pairs each subagent/catalog with the call that started it:
+// the call whose result names the same agent, else the tool/call logged
+// right before the catalog. Parallel calls are all logged before any child
+// exists, so a catalog can follow a later call than its own.
+func (w *walker) linkChildren() {
+	var rest []catalogLink
+	for _, c := range w.catalogs {
+		id, ok := w.agents[c.data.Name]
+		if !ok {
+			rest = append(rest, c)
+			continue
+		}
+		if _, seen := w.children[id]; !seen {
+			w.children[id] = c.data
+		}
+	}
+	for _, c := range rest {
+		if _, seen := w.children[c.after]; c.after != "" && !seen {
+			w.children[c.after] = c.data
 		}
 	}
 }
