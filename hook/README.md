@@ -39,13 +39,15 @@ If you already have the binary, run `flashcat-hook install claude --endpoint ...
 | Antigravity | Restart agy. The Antigravity app and IDE read the same `~/.gemini/config/hooks.json`, so reopening them is enough. Run `/hooks` in agy to confirm the `flashcat` Stop hook is loaded |
 | DeepSeek Harness | Install the hook bridge into each profile you use and mount it, then restart dsh (installation prints both steps with your paths; `web` below is an example profile) |
 
-For DeepSeek Harness, `install dsh` writes `${DSH_HOME:-~/.dsh}/hooks.json`. dsh reads it only through the experimental `@deepseek-ai/dsh-hooks-claude-code` plugin:
+For DeepSeek Harness, `install dsh` writes `${DSH_HOME:-~/.dsh}/hooks.json`. dsh reads it only through the experimental `@deepseek-ai/dsh-hooks-claude-code` plugin. The plugin must have the same version as dsh, so the command reads it from `dsh --version`. The packages' npm `latest` tag is an older release that dsh 0.3 rejects:
 
 ```bash
-dsh plugin --profile web add @deepseek-ai/dsh-hooks-claude-code @deepseek-ai/dsh-hook-protocol
+v=$(dsh --version) && dsh plugin --profile web add "@deepseek-ai/dsh-hooks-claude-code@$v" "@deepseek-ai/dsh-hook-protocol@$v"
 ```
 
-Then append this to `~/.dsh/profiles/web/cordis.patch.yml`, keeping what is already there. If the profile already mounts `hooks-claude-code`, point its `configPath` at this file instead.
+In PowerShell: `$v = dsh --version; dsh plugin --profile web add "@deepseek-ai/dsh-hooks-claude-code@$v" "@deepseek-ai/dsh-hook-protocol@$v"`.
+
+Then edit `~/.dsh/profiles/web/cordis.patch.yml`. In a new profile this file holds only comments and a `[]` line: replace the `[]` with the lines below, because dsh fails to parse a list appended after it. If the file already has entries, add these after them. If the profile already mounts `hooks-claude-code`, point its `configPath` at this file instead.
 
 ```yaml
 - insert:

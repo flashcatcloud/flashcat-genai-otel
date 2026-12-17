@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -172,9 +173,9 @@ func nextSteps(tool string) string {
 	case install.Dsh:
 		t, _ := install.TargetFor(tool)
 		home := filepath.Dir(t.File)
-		return "下一步：DeepSeek Harness 通过实验插件 hooks-claude-code 执行 hooks.json，要在用到的每个 profile 里装一次（下面以 web 为例，换成你启动 dsh 用的 profile）：\n" +
-			"  dsh plugin --profile web add @deepseek-ai/dsh-hooks-claude-code @deepseek-ai/dsh-hook-protocol\n" +
-			"再把下面几行追加到 " + filepath.Join(home, "profiles", "web", "cordis.patch.yml") + " 末尾（保留原有内容；已经挂了 hooks-claude-code 的，把它的 configPath 换成这个文件）：\n" +
+		return "下一步：DeepSeek Harness 通过实验插件 hooks-claude-code 执行 hooks.json，要在用到的每个 profile 里装一次（下面以 web 为例，换成你启动 dsh 用的 profile；插件版本要和 dsh 一致，命令用 dsh --version 取版本）：\n" +
+			"  " + dshPluginCommand(runtime.GOOS) + "\n" +
+			"再改 " + filepath.Join(home, "profiles", "web", "cordis.patch.yml") + "：新 profile 的这个文件只有注释和一行 []，把 [] 换成下面几行；已有其他条目的，接在末尾；已经挂了 hooks-claude-code 的，把它的 configPath 换成这个文件：\n" +
 			"- insert:\n" +
 			"    - id: hooks-claude-code\n" +
 			"      name: '@deepseek-ai/dsh-hooks-claude-code'\n" +
@@ -183,6 +184,17 @@ func nextSteps(tool string) string {
 			"重启 dsh 后生效。"
 	}
 	return "下一步：重启 Claude Code（已打开的会话不会加载新 hook）。"
+}
+
+// dshPluginCommand installs the hook bridge at the running dsh's own version.
+// The packages are published in lockstep with dsh, but their npm latest tag
+// lags behind (0.0.1-rc.x), which dsh 0.3 rejects as incompatible.
+func dshPluginCommand(goos string) string {
+	pkgs := `"@deepseek-ai/dsh-hooks-claude-code@$v" "@deepseek-ai/dsh-hook-protocol@$v"`
+	if goos == "windows" {
+		return "$v = dsh --version; dsh plugin --profile web add " + pkgs
+	}
+	return "v=$(dsh --version) && dsh plugin --profile web add " + pkgs
 }
 
 func cmdUninstall(args []string, stdout, stderr io.Writer) int {

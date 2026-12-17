@@ -945,6 +945,24 @@ func dshSession(t *testing.T, dshHome string) {
 	}
 }
 
+// The bridge's npm latest tag is an old release dsh rejects, so the printed
+// command pins both packages to the running dsh's version.
+func TestDshPluginCommandPinsVersion(t *testing.T) {
+	pkgs := ` add "@deepseek-ai/dsh-hooks-claude-code@$v" "@deepseek-ai/dsh-hook-protocol@$v"`
+	for goos, want := range map[string]string{
+		"darwin":  "v=$(dsh --version) && dsh plugin --profile web" + pkgs,
+		"linux":   "v=$(dsh --version) && dsh plugin --profile web" + pkgs,
+		"windows": "$v = dsh --version; dsh plugin --profile web" + pkgs,
+	} {
+		if got := dshPluginCommand(goos); got != want {
+			t.Errorf("%s:\n got %s\nwant %s", goos, got, want)
+		}
+	}
+	if s := nextSteps("dsh"); !strings.Contains(s, dshPluginCommand(runtime.GOOS)) || !strings.Contains(s, "把 [] 换成下面几行") {
+		t.Fatalf("nextSteps:\n%s", s)
+	}
+}
+
 const dshStopPayload = `{"session_id":"session-bash","transcript_path":"","hook_event_name":"Stop","stop_hook_active":false,"cwd":"/work/demo"}`
 
 func TestEndToEndDsh(t *testing.T) {
