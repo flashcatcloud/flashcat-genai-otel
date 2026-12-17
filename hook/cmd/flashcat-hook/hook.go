@@ -335,19 +335,25 @@ func sandboxStateHome() string {
 }
 
 // useSandboxStateDir moves state, locks, pending events and hook.log to
-// the temp directory when the state directory cannot be written.
+// the temp directory when the state directory cannot be written. The temp
+// directory can be shared (/tmp on Linux), where another user could create
+// ours first and plant symlinks in it, so it is used only when private.
 func useSandboxStateDir() {
 	if runtime.GOOS == "windows" || writableDir(config.StateDir()) {
 		return
 	}
-	_ = os.Setenv("XDG_STATE_HOME", sandboxStateHome())
+	home := sandboxStateHome()
+	if err := os.MkdirAll(home, 0o700); err != nil || !privateDir(home) {
+		return
+	}
+	_ = os.Setenv("XDG_STATE_HOME", home)
 }
 
 // sandboxStateDir returns the state directory a sandboxed hook used, ""
 // when there is none.
 func sandboxStateDir() string {
 	d := filepath.Join(sandboxStateHome(), "flashcat-hook")
-	if fi, err := os.Stat(d); err == nil && fi.IsDir() && d != config.StateDir() {
+	if fi, err := os.Stat(d); err == nil && fi.IsDir() && d != config.StateDir() && privateDir(sandboxStateHome()) {
 		return d
 	}
 	return ""

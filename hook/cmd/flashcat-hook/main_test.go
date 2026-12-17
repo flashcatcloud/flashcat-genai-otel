@@ -1046,6 +1046,57 @@ func TestDshSandboxedStateDir(t *testing.T) {
 	}
 }
 
+// The temp directory can be shared (/tmp on Linux): a sandbox directory that
+// others can write, or a symlink planted in its place, is not used.
+func TestDshSandboxedStateDirMustBePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs an unwritable directory")
+	}
+	for _, name := range []string{"open", "symlink"} {
+		t.Run(name, func(t *testing.T) {
+			home := sandbox(t)
+			tmp := filepath.Join(home, "tmp")
+			t.Setenv("TMPDIR", tmp)
+			planted := filepath.Join(tmp, fmt.Sprintf("flashcat-hook-%d", os.Getuid()))
+			target := filepath.Join(home, "elsewhere")
+			for _, d := range []string{tmp, target} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			watched := target
+			if name == "open" {
+				watched = planted
+				if err := os.Mkdir(planted, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(planted, 0o777); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Symlink(target, planted); err != nil {
+				t.Fatal(err)
+			}
+			_, srv := newCollector(t)
+			if code, out, errs := exec(t, "", "install", "dsh", "--endpoint", srv.URL+"/v1/traces", "--key", "kid_t:secret", "--app", "coding-test"); code != 0 {
+				t.Fatalf("install exit %d\n%s\n%s", code, out, errs)
+			}
+			dshSession(t, filepath.Join(home, ".dsh"))
+			stateDir := config.StateDir()
+			if err := os.Chmod(stateDir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(stateDir, 0o700) })
+			exec(t, dshStopPayload, "hook", "dsh")
+			if got := os.Getenv("XDG_STATE_HOME"); got != filepath.Join(home, ".local", "state") {
+				t.Fatalf("XDG_STATE_HOME moved to %s", got)
+			}
+			if entries, err := os.ReadDir(watched); err != nil || len(entries) != 0 {
+				t.Fatalf("%s: %v %v", watched, err, entries)
+			}
+		})
+	}
+}
+
 // A later Stop of a dsh session sends only its own turn (the parser keeps no
 // state), so it must not drop the pending event of an earlier failed Stop.
 func TestDshFailedStopReplayedAfterLaterStop(t *testing.T) {
