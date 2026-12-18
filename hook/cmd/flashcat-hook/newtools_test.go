@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -124,6 +126,105 @@ func TestOpenCodePayloadOutsideInbox(t *testing.T) {
 	}
 	if c.requests() != 1 {
 		t.Errorf("sent from a file outside the inbox")
+	}
+}
+
+// openCodeWindow is a snapshot as the plugin writes it after turn last:
+// turns from..last, each a prompt, a reply and an idle.
+func openCodeWindow(t *testing.T, from, last int) []byte {
+	t.Helper()
+	const t0 = 1797162333000
+	var msgs []any
+	for n := from; n <= last; n++ {
+		at := int64(t0 + n*1000)
+		msgs = append(msgs,
+			map[string]any{"id": fmt.Sprintf("msg_u%02d", n), "type": "user", "time": map[string]any{"created": at}, "text": fmt.Sprint("q", n)},
+			map[string]any{
+				"id": fmt.Sprintf("msg_a%02d", n), "type": "assistant", "model": map[string]any{"id": "deepseek-flash", "providerID": "deepseek"}, "finish": "stop",
+				"tokens": map[string]any{"input": 10, "output": 5, "reasoning": 0, "cache": map[string]any{"read": 0, "write": 0}},
+				"time":   map[string]any{"created": at + 10, "completed": at + 500}, "content": []any{map[string]any{"type": "text", "text": "ok"}},
+			},
+			map[string]any{"id": fmt.Sprintf("msg_i%02d", n), "type": "idle", "time": map[string]any{"created": at + 510}, "outcome": "succeeded"},
+		)
+	}
+	b, err := json.Marshal(map[string]any{
+		"hook_event_name": "session.execution.succeeded", "session_id": "ses_p", "cwd": "/repo", "opencode_version": "2.5.1",
+		"session": map[string]any{"id": "ses_p"}, "messages": msgs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// While delivery fails, turns slide out of the plugin's 10-turn window; they
+// are still sent once it works again, and none twice.
+func TestOpenCodeOutageLongerThanTheWindow(t *testing.T) {
+	sandbox(t)
+	t.Setenv("OPENCODE_CONFIG_DIR", "")
+	c, srv := newCollector(t)
+	installTool(t, "opencode", srv.URL)
+	probe := c.requests() // the connectivity test of install
+	hook := func(last int) {
+		t.Helper()
+		from := max(1, last-9)
+		file := writeSnapshot(t, fmt.Sprintf("ses_p-evt%02d.json", last), openCodeWindow(t, from, last))
+		if code, _, _ := exec(t, "", "hook", "opencode", "--payload", file); code != 0 {
+			t.Fatal("hook exit code")
+		}
+	}
+	hook(1)
+	c.status.Store(503)
+	for last := 2; last <= 12; last++ {
+		hook(last)
+	}
+	c.status.Store(200)
+	hook(13)
+
+	traces := map[string]int{}
+	c.mu.Lock()
+	for i, td := range c.traces {
+		if i < probe || !c.ok[i] {
+			continue
+		}
+		for a := 0; a < td.ResourceSpans().Len(); a++ {
+			ss := td.ResourceSpans().At(a).ScopeSpans()
+			for b := 0; b < ss.Len(); b++ {
+				for k := 0; k < ss.At(b).Spans().Len(); k++ {
+					if sp := ss.At(b).Spans().At(k); sp.ParentSpanID().IsEmpty() {
+						traces[sp.TraceID().String()]++
+					}
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
+	if len(traces) != 13 {
+		t.Fatalf("%d turns delivered, want 13", len(traces))
+	}
+	for id, n := range traces {
+		if n != 1 {
+			t.Errorf("turn %s delivered %d times", id, n)
+		}
+	}
+}
+
+func TestOpenCodePayloadTooLarge(t *testing.T) {
+	sandbox(t)
+	t.Setenv("OPENCODE_CONFIG_DIR", "")
+	c, srv := newCollector(t)
+	installTool(t, "opencode", srv.URL)
+	big := append(openCodeSnapshot(t), bytes.Repeat([]byte(" "), maxPayload)...)
+	file := writeSnapshot(t, "ses_p-big.json", big)
+	exec(t, "", "hook", "opencode", "--payload", file)
+	if c.requests() != 1 {
+		t.Errorf("sent from a cut snapshot")
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Errorf("snapshot kept: %v", err)
+	}
+	if b, _ := os.ReadFile(logPath()); !strings.Contains(string(b), "larger than 32 MiB") {
+		t.Errorf("log does not say why: %s", b)
 	}
 }
 

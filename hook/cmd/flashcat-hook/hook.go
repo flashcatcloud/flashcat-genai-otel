@@ -16,6 +16,7 @@ import (
 
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/config"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/model"
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/opencode"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/otlp"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/state"
 )
@@ -238,6 +239,18 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 	}
 	defer sess.Close()
 
+	// An OpenCode snapshot holds only the last turns, and the session keeps a
+	// single pending entry: while delivery fails, each new snapshot takes in
+	// the pending one, so turns that slid out of the window are still sent
+	// once delivery works again. The state did not advance meanwhile, so the
+	// turns sent before the failure are not sent twice.
+	if tool == "opencode" && o.replay == nil {
+		if old, _ := store.LoadPending(tool, key); old != nil {
+			raw = opencode.MergeSnapshots(old.Payload, raw, maxPayload)
+			ev.Raw = raw
+		}
+	}
+
 	res, err := p.Collect(ev, sess.Prev())
 	if err != nil {
 		err = fmt.Errorf("collect: %w", err)
@@ -414,10 +427,14 @@ func readPayload(tool string, args []string, stdin io.Reader) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxPayload))
+	raw, err := io.ReadAll(io.LimitReader(f, maxPayload+1))
 	f.Close()
 	_ = os.Remove(file)
 	cleanInbox(filepath.Dir(file), time.Now())
+	if err == nil && len(raw) > maxPayload {
+		// A cut snapshot is not valid JSON: say why instead.
+		return nil, fmt.Errorf("--payload %s: snapshot is larger than %d MiB", file, maxPayload>>20)
+	}
 	return raw, err
 }
 

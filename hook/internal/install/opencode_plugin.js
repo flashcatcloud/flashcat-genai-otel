@@ -6,7 +6,7 @@
 // sessions they started), writes that to a private file and starts flashcat-hook, which sends the turn and deletes
 // the file. It never throws into OpenCode and never waits for flashcat-hook.
 import { spawn } from "node:child_process"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 const BIN = @BIN@
@@ -17,8 +17,30 @@ const MAX_TURNS = 10
 const MAX_DEPTH = 4
 // Message types flashcat-hook groups into turns (turnTypes in internal/opencode).
 const TURN_TYPES = new Set(["user", "synthetic", "assistant", "compaction", "idle"])
+// Longer strings are cut in the snapshot. The exporter keeps at most 20000 characters per attribute anyway, and
+// attachments or long tool output could otherwise push a snapshot past the 32 MiB flashcat-hook reads.
+const MAX_STRING = 32768
+// Snapshots no flashcat-hook run picked up (it could not start) are removed after a day, as the hook does.
+const INBOX_MAX_AGE = 24 * 60 * 60 * 1000
 
 const safe = (s) => String(s).replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80)
+const cut = (_, v) => (typeof v === "string" && v.length > MAX_STRING ? v.slice(0, MAX_STRING) + "…[truncated]" : v)
+
+function sweep(now) {
+  let names
+  try {
+    names = readdirSync(INBOX)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue
+    const file = join(INBOX, name)
+    try {
+      if (now - statSync(file).mtimeMs > INBOX_MAX_AGE) unlinkSync(file)
+    } catch {}
+  }
+}
 
 // recent keeps the last MAX_TURNS turns. It cuts only where flashcat-hook starts a turn (a user message
 // after an idle, or with no turn open), never at a prompt queued into a running turn: the rest of that
@@ -80,15 +102,21 @@ async function handle(ctx, ev) {
     children,
   }
   mkdirSync(INBOX, { recursive: true, mode: 0o700 })
+  sweep(Date.now())
   const file = join(INBOX, `${safe(sessionID)}-${safe(ev.id || Date.now())}.json`)
   try {
     // wx: each OpenCode location loads its own copy of the plugin; the first to write the event wins.
-    writeFileSync(file, JSON.stringify(payload), { mode: 0o600, flag: "wx" })
+    writeFileSync(file, JSON.stringify(payload, cut), { mode: 0o600, flag: "wx" })
   } catch {
     return
   }
   const child = spawn(BIN, ["hook", "opencode", "--payload", file], { stdio: "ignore", detached: true, windowsHide: true })
-  child.on("error", () => {})
+  child.on("error", () => {
+    // flashcat-hook did not start (moved or deleted without uninstall): nothing will read the snapshot.
+    try {
+      unlinkSync(file)
+    } catch {}
+  })
   child.unref()
 }
 
