@@ -16,6 +16,7 @@ import (
 
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/config"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/model"
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/opencode"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/otlp"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/state"
 )
@@ -118,12 +119,15 @@ func cmdHook(args []string, stdin io.Reader, stdout io.Writer) (code int) {
 		code = 0
 	}()
 
-	raw, _ := io.ReadAll(io.LimitReader(stdin, maxPayload))
+	raw, rerr := readPayload(tool, args, stdin)
 	if tool == "dsh" {
 		raw = withDshHome(raw, args[1:])
 		useSandboxStateDir()
 	}
 	plErr := json.Unmarshal(raw, &pl)
+	if rerr != nil {
+		plErr = rerr
+	}
 	pl.normalize()
 	if replyFirst[tool] {
 		// Reply first, before config or anything else (CONTRACT §3.3).
@@ -219,7 +223,7 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 	if ev.Cwd == "" && len(pl.WorkspaceRoots) > 0 {
 		ev.Cwd = pl.WorkspaceRoots[0]
 	}
-	ev.Final = (tool == "claude" && pl.Event == "SessionEnd") || (tool == "cursor" && pl.Event == "sessionEnd")
+	ev.Final = ((tool == "claude" || tool == "codebuddy") && pl.Event == "SessionEnd") || (tool == "cursor" && pl.Event == "sessionEnd")
 
 	key := ev.SessionID
 	if key == "" {
@@ -234,6 +238,18 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 		return outcome{lockBusy: true, err: err}
 	}
 	defer sess.Close()
+
+	// An OpenCode snapshot holds only the last turns, and the session keeps a
+	// single pending entry: while delivery fails, each new snapshot takes in
+	// the pending one, so turns that slid out of the window are still sent
+	// once delivery works again. The state did not advance meanwhile, so the
+	// turns sent before the failure are not sent twice.
+	if tool == "opencode" && o.replay == nil {
+		if old, _ := store.LoadPending(tool, key); old != nil {
+			raw = opencode.MergeSnapshots(old.Payload, raw, maxPayload)
+			ev.Raw = raw
+		}
+	}
 
 	res, err := p.Collect(ev, sess.Prev())
 	if err != nil {
@@ -380,4 +396,59 @@ func expandHome(p string) string {
 		}
 	}
 	return p
+}
+
+// opencodeInboxDir is the directory name of the OpenCode plugin's snapshots
+// (install.OpenCodeInbox); --payload only reads and deletes files in one.
+const opencodeInboxDir = "opencode-inbox"
+
+// inboxMaxAge is how long a snapshot no hook run picked up is kept.
+const inboxMaxAge = 24 * time.Hour
+
+// readPayload reads the hook event from stdin, or for OpenCode from the
+// snapshot the plugin wrote (`hook opencode --payload <file>`): a file
+// survives the plugin's process exiting, which a pipe would not. The file is
+// deleted after reading, and old leftovers next to it are cleaned up.
+func readPayload(tool string, args []string, stdin io.Reader) ([]byte, error) {
+	file := ""
+	for i := 1; i+1 < len(args); i++ {
+		if args[i] == "--payload" {
+			file = args[i+1]
+		}
+	}
+	if tool != "opencode" || file == "" {
+		return io.ReadAll(io.LimitReader(stdin, maxPayload))
+	}
+	file = filepath.Clean(file)
+	if filepath.Base(filepath.Dir(file)) != opencodeInboxDir || filepath.Ext(file) != ".json" {
+		return nil, fmt.Errorf("--payload %s: not an OpenCode snapshot", file)
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxPayload+1))
+	f.Close()
+	_ = os.Remove(file)
+	cleanInbox(filepath.Dir(file), time.Now())
+	if err == nil && len(raw) > maxPayload {
+		// A cut snapshot is not valid JSON: say why instead.
+		return nil, fmt.Errorf("--payload %s: snapshot is larger than %d MiB", file, maxPayload>>20)
+	}
+	return raw, err
+}
+
+func cleanInbox(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > inboxMaxAge {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }

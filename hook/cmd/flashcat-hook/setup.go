@@ -138,10 +138,14 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "写入 hook 配置失败：%v\n", err)
 		return 1
 	}
-	switch res.Action {
-	case install.Created:
+	switch {
+	case tool == install.OpenCode && res.Action != install.Unchanged:
+		fmt.Fprintf(stdout, "已写入 OpenCode 插件 %s（每轮执行结束时上报）\n", res.File)
+	case tool == install.OpenCode:
+		fmt.Fprintf(stdout, "OpenCode 插件 %s 已是最新，未改动\n", res.File)
+	case res.Action == install.Created:
 		fmt.Fprintf(stdout, "已新建 %s 并注册 hook（%s）\n", res.File, strings.Join(target.Events, "、"))
-	case install.Updated:
+	case res.Action == install.Updated:
 		fmt.Fprintf(stdout, "已在 %s 注册 hook（%s），原文件备份为 %s\n", res.File, strings.Join(target.Events, "、"), res.Backup)
 	default:
 		fmt.Fprintf(stdout, "%s 里已有 hook，未改动\n", res.File)
@@ -182,6 +186,10 @@ func nextSteps(tool string) string {
 			"      config:\n" +
 			"        configPath: " + t.File + "\n" +
 			"重启 dsh 后生效。"
+	case install.OpenCode:
+		return "下一步：OpenCode 2.x 会自动加载新插件；没有生效时运行 opencode service restart。OpenCode 1.x（opencode-ai）不加载这个插件。"
+	case install.CodeBuddy:
+		return "下一步：重启 CodeBuddy（已打开的会话不会加载新 hook）；CodeBuddy IDE 和 VS Code、JetBrains 插件读同一份 hook 配置，重开即可。"
 	}
 	return "下一步：重启 Claude Code（已打开的会话不会加载新 hook）。"
 }
@@ -212,9 +220,12 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "移除 hook 失败：%v\n", err)
 		return 1
 	}
-	if res.Action == install.Updated {
+	switch res.Action {
+	case install.Updated:
 		fmt.Fprintf(stdout, "已从 %s 移除 flashcat-hook，原文件备份为 %s\n", res.File, res.Backup)
-	} else {
+	case install.Removed:
+		fmt.Fprintf(stdout, "已删除 flashcat-hook 插件 %s\n", res.File)
+	default:
 		fmt.Fprintf(stdout, "%s 里没有 flashcat-hook 的条目\n", res.File)
 	}
 	if *purge {
@@ -360,7 +371,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		if ts.Error != "" {
 			mark += "（" + ts.Error + "）"
 		}
-		fmt.Fprintf(stdout, "  %-7s %s  %s\n", t, mark, ts.File)
+		fmt.Fprintf(stdout, "  %-9s %s  %s\n", t, mark, ts.File)
 	}
 	fmt.Fprintln(stdout, "\n最近一次上报")
 	if e := r.LastExport; e != nil {

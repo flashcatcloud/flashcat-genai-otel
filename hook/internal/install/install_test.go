@@ -23,7 +23,23 @@ func sandbox(t *testing.T) string {
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	t.Setenv("DSH_HOME", "")
+	t.Setenv("CODEBUDDY_CONFIG_DIR", "")
+	t.Setenv("OPENCODE_CONFIG_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".state"))
 	return home
+}
+
+// jsonTools are the tools whose hooks live in a JSON configuration file
+// (OpenCode gets a plugin file instead).
+func jsonTools() []string {
+	var out []string
+	for _, tool := range Tools {
+		if tool != OpenCode {
+			out = append(out, tool)
+		}
+	}
+	return out
 }
 
 func target(t *testing.T, tool string) Target {
@@ -107,6 +123,16 @@ var existing = map[string]string{
     ]
   }
 }`,
+	CodeBuddy: `{
+  "model": "glm-5.3",
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "~/bin/guard.sh" } ] }
+    ],
+    "Stop": [ { "hooks": [ { "type": "command", "command": "afplay done.aiff" } ] } ]
+  }
+}
+`,
 	Cursor: `{
   "version": 1,
   "hooks": {
@@ -144,7 +170,7 @@ var existing = map[string]string{
 }
 
 func TestInstallMissingFile(t *testing.T) {
-	for _, tool := range Tools {
+	for _, tool := range jsonTools() {
 		t.Run(tool, func(t *testing.T) {
 			sandbox(t)
 			tg := target(t, tool)
@@ -198,7 +224,7 @@ func TestInstallMissingFile(t *testing.T) {
 }
 
 func TestInstallPreservesExistingAndUninstallRestores(t *testing.T) {
-	for _, tool := range Tools {
+	for _, tool := range jsonTools() {
 		t.Run(tool, func(t *testing.T) {
 			sandbox(t)
 			tg := target(t, tool)
@@ -546,5 +572,85 @@ func TestDshTarget(t *testing.T) {
 	evs, _ := Registered(tg)
 	if strings.Join(evs, ",") != "Stop" {
 		t.Errorf("registered %v", evs)
+	}
+}
+
+func TestCodeBuddyTarget(t *testing.T) {
+	home := sandbox(t)
+	if tg := target(t, CodeBuddy); tg.File != filepath.Join(home, ".codebuddy", "settings.json") || strings.Join(tg.Events, ",") != "Stop,SessionEnd" {
+		t.Errorf("target %+v", tg)
+	}
+	t.Setenv("CODEBUDDY_CONFIG_DIR", filepath.Join(home, "cb"))
+	if tg := target(t, CodeBuddy); tg.File != filepath.Join(home, "cb", "settings.json") {
+		t.Errorf("CODEBUDDY_CONFIG_DIR ignored: %s", tg.File)
+	}
+}
+
+func TestOpenCodePlugin(t *testing.T) {
+	home := sandbox(t)
+	tg := target(t, OpenCode)
+	want := filepath.Join(home, ".config", "opencode", "plugins", "flashcat-hook", "server.js")
+	if tg.File != want {
+		t.Fatalf("file %s, want %s", tg.File, want)
+	}
+	if evs, err := Registered(tg); err != nil || len(evs) != 0 {
+		t.Fatalf("registered before install: %v %v", evs, err)
+	}
+	cmd := Command(bin, OpenCode)
+	res, err := Install(tg, cmd, now)
+	if err != nil || res.Action != Created || res.Backup != "" {
+		t.Fatalf("install %+v %v", res, err)
+	}
+	src := readFile(t, tg.File)
+	inbox := filepath.Join(home, ".state", "flashcat-hook", "opencode-inbox")
+	for _, s := range []string{
+		"// Runs: " + bin + " hook opencode",
+		`const BIN = "` + bin + `"`,
+		`const INBOX = "` + inbox + `"`,
+		`spawn(BIN, ["hook", "opencode", "--payload", file]`,
+		"export default {",
+	} {
+		if !strings.Contains(src, s) {
+			t.Errorf("plugin lacks %q", s)
+		}
+	}
+	if strings.Contains(src, "@BIN@") || strings.Contains(src, "@INBOX@") || strings.Contains(src, "@COMMAND@") {
+		t.Error("placeholders left in the plugin")
+	}
+	if evs, _ := Registered(tg); strings.Join(evs, ",") != strings.Join(OpenCodeEvents, ",") {
+		t.Errorf("registered %v", evs)
+	}
+	if res, _ := Install(tg, cmd, now); res.Action != Unchanged {
+		t.Errorf("reinstall action %s", res.Action)
+	}
+	// A new binary path rewrites the plugin in place, without a backup.
+	if res, err := Install(tg, Command("/opt/flashcat hook/flashcat-hook", OpenCode), now); err != nil || res.Action != Updated || res.Backup != "" {
+		t.Fatalf("update %+v %v", res, err)
+	}
+	if src := readFile(t, tg.File); !strings.Contains(src, `const BIN = "/opt/flashcat hook/flashcat-hook"`) {
+		t.Errorf("quoted path not unquoted: %s", src[:300])
+	}
+	if res, err := Uninstall(tg, now); err != nil || res.Action != Removed {
+		t.Fatalf("uninstall %+v %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Dir(tg.File)); !os.IsNotExist(err) {
+		t.Errorf("plugin directory kept: %v", err)
+	}
+	if res, _ := Uninstall(tg, now); res.Action != Unchanged {
+		t.Errorf("second uninstall %s", res.Action)
+	}
+
+	// Someone else's file at our path is left alone.
+	writeFile(t, tg.File, "export default { id: 'mine', setup() {} }\n")
+	if _, err := Install(tg, cmd, now); err == nil {
+		t.Error("overwrote a foreign plugin")
+	}
+	if res, _ := Uninstall(tg, now); res.Action != Unchanged || readFile(t, tg.File) == "" {
+		t.Error("removed a foreign plugin")
+	}
+
+	t.Setenv("OPENCODE_CONFIG_DIR", filepath.Join(home, "oc"))
+	if tg := target(t, OpenCode); tg.File != filepath.Join(home, "oc", "plugins", "flashcat-hook", "server.js") {
+		t.Errorf("OPENCODE_CONFIG_DIR ignored: %s", tg.File)
 	}
 }

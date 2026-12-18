@@ -1,6 +1,6 @@
 # flashcat-hook contract
 
-`flashcat-hook` is a command-line program that runs as a hook in Claude Code, Codex, Cursor, Google Antigravity (the `agy` CLI, the Antigravity app, and the IDE), and DeepSeek Harness (`dsh`). It reads local session transcripts or hook events, creates spans using OTel GenAI semantic conventions, and sends them to the Flashcat ingest gateway over OTLP.
+`flashcat-hook` is a command-line program that runs as a hook in Claude Code, Codex, Cursor, Google Antigravity (the `agy` CLI, the Antigravity app, and the IDE), DeepSeek Harness (`dsh`), and CodeBuddy, and from a plugin in OpenCode. It reads local session transcripts, hook events, or session snapshots, creates spans using OTel GenAI semantic conventions, and sends them to the Flashcat ingest gateway over OTLP.
 
 If the implementation differs from this document, this document takes precedence.
 
@@ -15,12 +15,14 @@ hook/
   internal/config/       Configuration file, environment variables, identity (Git email)
   internal/state/        Per-session state files and file locks
   internal/otlp/         Turn → ptrace, ID derivation, content levels, truncation, sending, probe
-  internal/install/      Adds or removes hook configuration for each tool
+  internal/install/      Adds or removes hook configuration (and the OpenCode plugin) for each tool
   internal/claude/       Claude Code parser (model.Parser)
   internal/codex/        Codex parser (model.Parser)
   internal/cursor/       Cursor parser (model.Parser)
   internal/antigravity/  Antigravity parser (model.Parser)
   internal/deepseek/     DeepSeek Harness parser (model.Parser)
+  internal/opencode/     OpenCode parser (model.Parser), reads plugin snapshots
+  internal/codebuddy/    CodeBuddy parser (model.Parser)
   scripts/               release.sh, install.sh.tmpl, install.ps1.tmpl
   README.md              User documentation
 ```
@@ -31,11 +33,11 @@ The parsers depend only on the standard library and `internal/model` (`internal/
 
 | Subcommand | Description |
 |---|---|
-| `install <claude\|codex\|cursor\|agy\|dsh> --endpoint <url> --key <keyID:secret> --app <app name> [--content none\|no_tool_content\|full] [--user <email>]` | Writes the configuration file (permissions 600), merges hook entries into the tool's configuration, then sends a probe and prints the result to the terminal (success, or the HTTP status code and reason). Rerunning it overwrites the configuration without adding duplicate hooks |
-| `uninstall <tool>` | Removes only the Flashcat hook entries. The configuration file is kept because the other tools may still use it. Add `--purge` to delete the configuration and state |
+| `install <claude\|codex\|cursor\|agy\|dsh\|opencode\|codebuddy> --endpoint <url> --key <keyID:secret> --app <app name> [--content none\|no_tool_content\|full] [--user <email>]` | Writes the configuration file (permissions 600), merges hook entries into the tool's configuration, then sends a probe and prints the result to the terminal (success, or the HTTP status code and reason). Rerunning it overwrites the configuration without adding duplicate hooks |
+| `uninstall <tool>` | Removes only the Flashcat hook entries (for OpenCode, the plugin file). The configuration file is kept because other tools may still use it. Add `--purge` to delete the configuration and state |
 | `status [--json]` | Shows the configuration (with the key masked), hook registration for each tool, the time and result of the last export, and the log path |
 | `test` | Sends a probe using the current configuration and prints the result. Exits with 0 on success or 1 on failure |
-| `hook <tool>` | Called by the tool. Reads one JSON event from stdin. **Always exits with 0.** Errors go only to the log. Cursor and Antigravity require a response on stdout first (§3.3, §3.5); `hook dsh` writes nothing to stdout and takes `--dsh-home <dir>` (§3.6) |
+| `hook <tool>` | Called by the tool. Reads one JSON event from stdin. **Always exits with 0.** Errors go only to the log. Cursor and Antigravity require a response on stdout first (§3.3, §3.5); `hook dsh` writes nothing to stdout and takes `--dsh-home <dir>` (§3.6). `hook opencode --payload <file>` reads the event from a snapshot file the OpenCode plugin wrote and deletes it (§3.7) |
 | `version` | Shows the version |
 
 The `FLASHCAT_HOOK_ENDPOINT`, `FLASHCAT_HOOK_KEY`, `FLASHCAT_HOOK_APP`, `FLASHCAT_HOOK_CONTENT`, and `FLASHCAT_HOOK_USER` environment variables can supply `install` arguments. They also override the configuration file at runtime, which is useful in CI. `FLASHCAT_HOOK_DISABLED=1` disables export.
@@ -109,7 +111,7 @@ Skip registering `subagentStart` because it is a permissions hook and an incorre
 
 ### 3.4 Identifying the event source
 
-Cursor also runs hooks configured in the Claude Code format. If the event JSON contains `cursor_version`, only `hook cursor` processes it. `hook claude` and `hook codex` exit immediately with 0.
+Cursor also runs hooks configured in the Claude Code format. If the event JSON contains `cursor_version`, only `hook cursor` processes it. The other tools' hooks exit immediately with 0. CodeBuddy reads only its own settings, never `~/.claude/settings.json`, so its events never reach `hook claude`.
 
 ### 3.5 Antigravity
 
@@ -134,6 +136,20 @@ DeepSeek Harness runs Claude Code style hooks only through its experimental `@de
 - Payload: `{"session_id","transcript_path":"","hook_event_name":"Stop","stop_hook_active":false,"cwd"}`. `transcript_path` is always empty; `cwd` is the session's current directory.
 - stdout: dsh parses output that starts with `{` as a hook decision and exit code 2 as "block" (another model step). `hook dsh` prints nothing and exits with 0.
 
+### 3.7 OpenCode
+
+OpenCode 2.x (`@opencode/cli`, the `anomalyco/opencode` line) has no command hooks. Its only extension point is plugins that run inside the OpenCode service. `install opencode` writes a plugin that flashcat-hook owns to `${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/opencode}/plugins/flashcat-hook/server.js`. OpenCode discovers plugin directories there and loads them without an entry in `opencode.json`, which installation leaves intact. The plugin source is generated from `internal/install/opencode_plugin.js` with the binary path and the snapshot directory baked in. A comment line containing `<binary> hook opencode` identifies it (§3 rule 4). Reinstalling rewrites the file without a backup. If a file at that path was not written by flashcat-hook, installation stops with an error, and uninstallation deletes only our file (and the directory when it becomes empty). OpenCode 1.x (`opencode-ai`) has an incompatible plugin API and does not load this plugin.
+
+- **Trigger.** The plugin subscribes to `session.execution.succeeded`, `session.execution.failed`, and `session.execution.interrupted`. Events for sessions with a `parentID` (subagent sessions) are skipped because they are sent with their parent.
+- **Snapshot.** For the session it reads `session.get` and `session.context` (the messages after the last compaction), keeps its last 10 turns (it cuts only at a user message that starts a turn as §5.6 groups them, never at a prompt queued into a running turn, so a turn keeps its key), and reads every child session named by a tool part's `state.metadata.sessionID` the same way, without the cut, up to 4 levels. Strings longer than 32768 characters are cut and end in `…[truncated]` (the exporter keeps at most 20000 per attribute, §4.4), so attachments and long tool output do not push a snapshot past the 32 MiB `--payload` reads. It writes `{hook_event_name, session_id, cwd, opencode_version, session, messages, children: {<id>: {session, messages}}}` to `<state>/opencode-inbox/<session>-<event id>.json` (directory 700, file 600, exclusive create, so the copies of the plugin that several OpenCode locations load handle each event once). It then starts `<binary> hook opencode --payload <file>` detached, without waiting. If the binary cannot be started it deletes the file, and before each write it deletes snapshots in the directory older than 24 hours. A file is used instead of stdin because OpenCode run with `--standalone` exits as soon as the run ends, which could cut a pipe short.
+- **The plugin never throws into OpenCode.** Every step catches its errors, and a dropped event subscription is reopened after 1 second.
+- `hook opencode --payload` only reads files with a `.json` extension in a directory named `opencode-inbox`. It deletes the file after reading it and deletes snapshots older than 24 hours in the same directory. A file over 32 MiB is rejected with an error that says so. Without `--payload` it reads stdin like other tools.
+- OpenCode has no session-end event (`Final` is never set). The service's environment is fixed when it starts, so `FLASHCAT_HOOK_*` overrides set later in a shell do not apply. Use the configuration file.
+
+### 3.8 CodeBuddy
+
+The file is `${CODEBUDDY_CONFIG_DIR:-~/.codebuddy}/settings.json`, in the Claude Code format (§3.1), with the events `Stop` and `SessionEnd`. CodeBuddy Code (the CLI) and the CodeBuddy IDE and VS Code / JetBrains plugins read the same user-level hooks.
+
 ## 4. OTLP output
 
 Use pdata to build `ptrace.Traces`, convert it to `ptraceotlp.ExportRequest` protobuf, gzip it, and send it with `POST <endpoint>` and the headers `Content-Type: application/x-protobuf`, `Content-Encoding: gzip`, and `Authorization: Basic base64(key)`. The total timeout is 3 seconds. Success requires a 2xx response and `partial_success.rejected_spans == 0`. State advances only on success. All turns from one hook invocation go into a single request unless it exceeds 4 MiB, in which case it is split.
@@ -143,17 +159,17 @@ Use pdata to build `ptrace.Traces`, convert it to `ptraceotlp.ExportRequest` pro
 | Attribute | Value |
 |---|---|
 | `service.name` | The configured `app` (such as `coding-platform`). The page generates this value without hard-coding the tool name |
-| `service.version` | Tool version (Claude Code `version`, Codex `cli_version`, Cursor `cursor_version`, Antigravity CLI `Language server version` from `<app dir>/cli.log`; empty for the Antigravity app and IDE and for DeepSeek Harness, whose log has no version) |
+| `service.version` | Tool version (Claude Code `version`, Codex `cli_version`, Cursor `cursor_version`, Antigravity CLI `Language server version` from `<app dir>/cli.log`, OpenCode `opencode_version` from the plugin, CodeBuddy `version` in the hook payload; empty for the Antigravity app and IDE and for DeepSeek Harness, whose log has no version) |
 | `telemetry.sdk.name` / `telemetry.sdk.version` | `flashcat-hook` / hook version |
 | `flashcat.source` | `coding_agent` marks the data as coming from a coding agent. Probes also require it |
-| `flashcat.tag.coding_tool` | `claude-code` / `codex` / `cursor` / `antigravity` / `deepseek-harness` |
+| `flashcat.tag.coding_tool` | `claude-code` / `codex` / `cursor` / `antigravity` / `deepseek-harness` / `opencode` / `codebuddy` |
 | `host.name` | Hostname |
 
 ### 4.2 Attributes on every span (set these on each span, not on the resource)
 
 | Attribute | Value |
 |---|---|
-| `gen_ai.agent.name` | `claude-code` / `codex` / `cursor` / `antigravity` / `deepseek-harness` (also used in subagent subtrees) |
+| `gen_ai.agent.name` | `claude-code` / `codex` / `cursor` / `antigravity` / `deepseek-harness` / `opencode` / `codebuddy` (also used in subagent subtrees) |
 | `gen_ai.conversation.id` | `Turn.SessionID` |
 | `user.id` | `Turn.UserID` → configured `user` → `git config user.email` (run in `Turn.Cwd`) → empty |
 | `flashcat.tag.repo` | `Turn.Repo`. If empty, use the remote URL of the Git repository at `Cwd` with the protocol and `.git` removed. If there is no remote, use the directory name |
@@ -193,7 +209,7 @@ Send one span named `flashcat-hook probe` with `flashcat.span.kind=onboarding_pr
 
 ### 4.7 Provider
 
-Claude Code uses `anthropic`. Codex uses `openai` unless `session_meta.model_provider` is set to a nonempty value other than openai, in which case it uses that value. Antigravity maps `claude*` → `anthropic`, `gpt*`, `o1*`, `o3*`, and `o4*` → `openai`, and everything else (the Gemini family) → `google`. DeepSeek Harness maps its provider routes `deepseek-official` and `deepseek-account` (and an empty route) → `deepseek` and passes other route names (user-configured gateways) through. Cursor maps model names as follows. `claude*` → `anthropic`, `gpt*`, `o1*`, `o3*`, `o4*`, and `codex*` → `openai`, `gemini*` → `google`, `grok*` → `xai`, `deepseek*` → `deepseek`, and all others → `cursor`.
+Claude Code uses `anthropic`. Codex uses `openai` unless `session_meta.model_provider` is set to a nonempty value other than openai, in which case it uses that value. Antigravity maps `claude*` → `anthropic`, `gpt*`, `o1*`, `o3*`, and `o4*` → `openai`, and everything else (the Gemini family) → `google`. DeepSeek Harness maps its provider routes `deepseek-official` and `deepseek-account` (and an empty route) → `deepseek` and passes other route names (user-configured gateways) through. Cursor maps model names as follows. `claude*` → `anthropic`, `gpt*`, `o1*`, `o3*`, `o4*`, and `codex*` → `openai`, `gemini*` → `google`, `grok*` → `xai`, `deepseek*` → `deepseek`, and all others → `cursor`. OpenCode uses the message's `model.providerID` (such as `anthropic`, `deepseek`, `openrouter`, `github-copilot`, or `opencode` for OpenCode Zen), and `opencode` when it is empty. CodeBuddy routes every vendor through its own gateway, so the vendor is read from the model id (the part after the last `/`): the Cursor mapping above plus `glm*` → `zhipu`, `kimi*` / `moonshot*` → `moonshot_ai`, `hunyuan*` / `hy*` → `tencent`, `minimax*` → `minimax`, `qwen*` → `dashscope`, `doubao*` → `volcengine`, and all others, including aliases such as `default-model`, → `codebuddy`. The names follow the provider aliases of the Flashcat price table.
 
 ## 5. Parsers
 
@@ -270,6 +286,33 @@ The parser follows dsh 0.3 session logs, format version 4 (see `internal/deepsee
 - **Model calls.** Each `assistant/message` is one Step (Key = `llm-<seq>`). Start = the latest `step/start`, `system/message`, `user/message`, `developer/message`, `request/header`, `request/context`, `model/selection`, or `llm/retry-started` before it; End = its `time`. `usage` (or the stream's `usage` chunk) is disjoint: Input = `inputTokens + cacheReadTokens + cacheWriteTokens`, plus CacheRead, CacheWrite, Output, Reasoning. Provider and ResponseModel come from `message.source`; RequestModel from the latest `request/header.config` / `request/context` / `model/selection`. Finish reasons from the stream's `finish` chunk: `stop`, `tool-calls` → `tool_calls`, `max-tokens` → `length`, `aborted` → `cancelled`, `error`. A failed `assistant/attempt` is a Step with finish reason `error` or `cancelled` and no usage. Input messages are the `user/message` texts (except `runtime-context` and `skill-catalog` injections) and tool results since the previous call. A compaction (`compaction/start` → `compaction/end`, provider, model and usage from `compaction/summary`) is a Step with Key `compact-<seq>`.
 - **Tools.** `tool/call {callId, name, arguments}` is a Step (Key = `tool-<callId>`), paired with `tool/result` by `message.toolCallId`. End is the result's `time`, or the `finishedAt` of the call's `job/settled` (results commit in call order). `data.error` → Error (`code: reason`), Aborted for `ABORTED*` codes; `message.isError` → Error. A call without a result is Aborted.
 - **Subagents.** A `subagent/catalog {childId, name}` links a call to a child session: the call whose `tool/result` has `meta {kind: "activation", name}` with the same name, else the `tool/call` logged right before the catalog (parallel calls are all logged before any child exists, so order alone can pick a later call). Read the child log (scan for `childId`), take its events from 1 second before the call to the end of the parent turn, and nest their Steps. Type = the child header's `agentPreset` (else `subagent`), Input = `arguments.prompt`, Status from the child's `turn/end`. Subagents run in the background: work after the parent turn ends is not exported. Nesting goes up to 4 levels.
+
+### 5.6 OpenCode (`internal/opencode`)
+
+Follows OpenCode 2.5.1 (`session.context` output, `SessionMessage.Info`). Field shapes were checked against the `session_message` / `session_part` rows of a local `opencode.db`. The input is the snapshot of §3.7; the parser reads no files.
+
+- Skip a snapshot whose `session.parentID` is set. `SessionID` is `session_id`, `Cwd` is `session.location.directory`, and `ToolVersion` is `opencode_version`.
+- **Turns.** Only `user`, `synthetic`, `assistant`, `compaction`, and `idle` messages take part (system notes, shell commands and agent/model/location switches are skipped). A `user` message after an `idle` (or the first one) starts a turn, `TurnKey` = its id. A `user` message sent while the agent is busy (before the idle) joins the running turn. A `synthetic` message after the idle (a subagent finished in the background and woke the parent up) and the parent's following steps and idle join the same turn. Messages before the first prompt (the window starts after a compaction) form a turn keyed `c:<first assistant id>` with an empty Input.
+- **Completion.** A turn followed by another is complete. The newest is complete once its last message is an `idle` and none of its subagent sessions is due to wake it up: a child whose last message is not an `idle` (still running), or whose last idle is later than the turn's last idle (the parent will run again). An `interrupted` turn is not woken up and is complete at its idle. Status follows the last idle's `outcome`: `succeeded` → OK, `failed` → Error (`idle.error.message`, else the last assistant error), `interrupted` → Aborted. A turn closed by the next prompt without an idle is Aborted. Start and End cover the turn's messages and steps.
+- **State.** Per TurnKey, a signature of the turn (message count, last message id, and the message count of its subagent sessions). A turn is sent when its signature changes, so a turn that grew (a wake-up) is re-sent with the same IDs and an unchanged one is not. The first-Collect rule (§5.0) marks every earlier complete turn of the snapshot as sent.
+- **Failed deliveries.** The session keeps one pending entry, and a snapshot holds only the last 10 turns. While delivery fails, each new event merges the pending snapshot into its own before parsing (the pending messages it no longer has go in front, child sessions of both are kept), and a failure stores the merged snapshot as the pending entry. Turns that slid out of the window during an outage are sent when delivery works again. The state does not advance while delivery fails, so turns sent before the outage are not sent again. A merge that would exceed 32 MiB keeps only the new snapshot.
+- **Model calls.** Each `assistant` message is one model call, Key = ResponseID = message id. Start = `time.created`, End = `time.completed` (else `streamed`, `firstToken`). Model = `model.id`, provider per §4.7, FinishReasons = [`finish`]. OpenCode's counts are disjoint, so `input_tokens = input + cache.read + cache.write`, `output_tokens = output + reasoning`, cache_read / cache_write / reasoning as given. `cost` (USD) is `ReportedCostUSD`. A `compaction` message that reports `tokens` and `model` is also a model call. The first call's input is the prompt; later calls use the previous call's tool results and any synthetic or queued user text in between.
+- **Tools.** Each `tool` content part is one Step, Key = CallID = part `id`. Start = `time.ran` (else `created`), End = `time.completed`. Arguments = `state.input` (JSON), Result = the text of `state.content`. `completed` → OK, except `metadata.interrupted` → Aborted and a nonzero `metadata.exit` → Error `exit <n>`. `error` → Aborted when `metadata.interrupted` or `error.type == "aborted"`, otherwise Error with the first line of `error.message`. A tool still `streaming` / `running` when the execution ended is Aborted.
+- **Subagents.** A tool part whose `state.metadata.sessionID` names a child in `children` gets a Subagent: Type = `input.agent` (else the child's assistant `agent`, else `subagent`), ID = the child session id, Input = `input.prompt`, Output = the child's last assistant text, Status from the child's last idle, Steps from the child's messages with the same rules (nested children recurse, up to 4 levels). The `subagent` tool returns as soon as the child starts, so the tool Step is widened to cover the child's run.
+
+### 5.7 CodeBuddy (`internal/codebuddy`)
+
+Follows `@tencent-ai/codebuddy-code` 2.191.3, read from its bundle (`LocalJsonlSessionStore`, the Agents SDK `AgentInputItem` types). **No recorded session was available**, so the field names come from the code, not from a transcript.
+
+- Events are `Stop` and `SessionEnd` (`Final=true`). `transcript_path` is `~/.codebuddy/projects/<compressed cwd>/<sessionId>.jsonl`. It is read incrementally by byte offset like Claude Code's (§5.1), with the same state and resend rules.
+- Each line is one item: `message` (`role` user / assistant, `content` a string or `input_text` / `output_text` parts), `function_call` (`callId`, `name`, `arguments` as a JSON string), `function_call_result` (`callId`, `status`, `output.text`), or `reasoning`. `timestamp` is epoch milliseconds. CodeBuddy's own items (`session-meta`, `turn-metrics`, `file-history-snapshot`, …) are skipped without logging; other unknown types are counted in the log.
+- **Turns.** A turn starts at a user `message` that starts a new request: `providerData.startsNewUserRequest == true`, or, when that field is absent, not `providerData.isMeta`. Compaction summaries (`isCompactInternal`, `isCompacted`, `isSummary`, `agent == "compact"`) and `isAdditionalData` never start a turn. `TurnKey` = `providerData.conversationRequestId` (CodeBuddy sends the same id as the Stop `generation_id`), else the item id. A prompt with the running turn's key stays in it.
+- **Completion.** Earlier turns are complete. The newest is complete on `SessionEnd`, or on a `Stop` whose `generation_id` is empty, equals its key, or matches no turn in the read window. A truncation retry fires Stop again for the same request; the turn is re-sent with the same IDs.
+- **Model calls.** All output items of one model response share `providerData.messageId` and make one Step (Key = ResponseID = messageId). The response's last item carries the usage in `message.usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`), else `providerData.usage` (`inputTokens`, `outputTokens`, `inputTokensDetails.cached_tokens`). **`input_tokens` already includes cache reads** (OpenAI semantics, and CodeBuddy's own context accounting uses it alone), so cache tokens are added only when they exceed it, as for Cursor. Reasoning = `outputTokensDetails.reasoning_tokens`. Model = `providerData.model` (RequestModel = `requestModelId`), provider per §4.7. Timing follows the Claude Code rule (§5.1): a call starts at the end of the previous step or the latest tool result and ends at its last item. `providerData.error` on a response makes the turn Error with its message.
+- **Tools.** Pair `function_call` and `function_call_result` by `callId`. Start and End are their timestamps. `providerData.toolResult.isError` / `toolResult.error`, or a `status` other than `completed`, means Error. Items with `providerData.isReferenceRead` (UI notices with fresh call ids) are skipped.
+- **Status.** A turn whose last item is a tool call or result (it never got a final reply) is Aborted. Output = the last assistant text, else the Stop's `last_assistant_message` for that request. `ToolVersion` = the payload's `version`. Items carry no git branch, so `GitBranch` stays empty.
+- **Subagents.** The `Agent` call's result carries `providerData.toolResult.subAgent` (`sessionId` such as `agent-<id>`, `role` = agent type, `mode` attached / background). The child transcript is `<transcript dir>/<sessionId>/subagents/<child sessionId>.jsonl`; when the descriptor is missing, `agent-*.meta.json` (or its `meta`) with `parentToolCallId == callId` names it. The whole child file is one subagent run: Type = `role`, else the call's `subagent_type` argument, else `general-purpose`; Input = its first user message. Nested agents recurse up to 4 levels. A background subagent's work after the parent turn was sent is not re-sent.
+- The CodeBuddy IDE runs the same hooks, but its transcript format is unverified. A transcript the parser cannot read produces no turns.
 
 ## 6. Releasing
 
