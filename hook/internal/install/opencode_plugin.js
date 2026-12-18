@@ -12,19 +12,29 @@ import { join } from "node:path"
 const BIN = @BIN@
 const INBOX = @INBOX@
 const TURN_END = ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"]
-// Prompts sent per execution: earlier turns went out when they ended.
+// Turns sent per execution: earlier turns went out when they ended.
 const MAX_TURNS = 10
 const MAX_DEPTH = 4
+// Message types flashcat-hook groups into turns (turnTypes in internal/opencode).
+const TURN_TYPES = new Set(["user", "synthetic", "assistant", "compaction", "idle"])
 
 const safe = (s) => String(s).replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80)
 
+// recent keeps the last MAX_TURNS turns. It cuts only where flashcat-hook starts a turn (a user message
+// after an idle, or with no turn open), never at a prompt queued into a running turn: the rest of that
+// turn would get the queued prompt's id as its key and be sent again as a new turn.
 function recent(messages) {
   if (!Array.isArray(messages)) return []
-  let seen = 0
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i] && messages[i].type === "user" && ++seen === MAX_TURNS) return messages.slice(i)
+  const starts = []
+  let last = "" // type of the last message of the open turn
+  for (let i = 0; i < messages.length; i++) {
+    const type = messages[i] && messages[i].type
+    if (!TURN_TYPES.has(type)) continue
+    if (type === "user" && (last === "" || last === "idle")) starts.push(i)
+    else if (last === "" && type !== "assistant") continue
+    last = type
   }
-  return messages
+  return starts.length > MAX_TURNS ? messages.slice(starts[starts.length - MAX_TURNS]) : messages
 }
 
 function childIDs(messages) {
