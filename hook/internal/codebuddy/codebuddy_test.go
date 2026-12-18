@@ -359,3 +359,21 @@ func TestParseTime(t *testing.T) {
 		t.Error("empty timestamp should be zero")
 	}
 }
+
+func TestContentText(t *testing.T) {
+	for raw, want := range map[string]string{
+		`"plain"`: "plain",
+		`[{"type":"output_text","text":"a"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"},{"type":"refusal","refusal":"no"}]`: "a\n[image]\nno",
+		`{"type":"text","text":"out"}`: "out",
+		// A command with no output: an empty text part, not its JSON.
+		`{"type":"text","text":""}`:                                       "",
+		`{"type":"input_image","image_url":"data:image/png;base64,AAAA"}`: "[image]",
+		// Not a content part: kept as is.
+		`{"exitCode":1}`: `{"exitCode":1}`,
+		`null`:           "",
+	} {
+		if got := contentText(json.RawMessage(raw)); got != want {
+			t.Errorf("contentText(%s) = %q, want %q", raw, got, want)
+		}
+	}
+}

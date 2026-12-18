@@ -187,23 +187,39 @@ func contentText(raw json.RawMessage) string {
 		}
 		var out []string
 		for _, p := range parts {
-			switch {
-			case p.Text != "":
-				out = append(out, p.Text)
-			case p.Refusal != "":
-				out = append(out, p.Refusal)
-			case strings.Contains(p.Type, "image"):
-				out = append(out, "[image]")
+			if t := p.text(); t != "" {
+				out = append(out, t)
 			}
 		}
 		return strings.Join(out, "\n")
 	case '{':
+		// A single part, as function_call_result.output is: an empty text
+		// part is an empty result, not its JSON.
 		var p part
-		if json.Unmarshal(raw, &p) == nil && p.Text != "" {
-			return p.Text
+		if json.Unmarshal(raw, &p) == nil && p.isPart() {
+			return p.text()
 		}
 	}
 	return string(raw)
+}
+
+func (p part) text() string {
+	switch {
+	case p.Text != "":
+		return p.Text
+	case p.Refusal != "":
+		return p.Refusal
+	case strings.Contains(p.Type, "image"):
+		return "[image]"
+	}
+	return ""
+}
+
+// isPart reports whether an object is a content part rather than some other
+// tool output that happens to be an object.
+func (p part) isPart() bool {
+	return p.Text != "" || p.Refusal != "" || p.Type == "text" || p.Type == "refusal" ||
+		strings.HasSuffix(p.Type, "_text") || strings.Contains(p.Type, "image")
 }
 
 // arguments returns function_call.arguments as raw JSON text.
