@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -56,7 +57,7 @@ func executable() (string, error) {
 
 func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || !validTool(args[0]) {
-		fmt.Fprintln(stderr, "用法：flashcat-hook install <claude|codex|cursor> --endpoint <url> --key <keyID:secret> --app <应用名> [--content none|no_tool_content|full] [--user <邮箱>]")
+		fmt.Fprintf(stderr, "用法：flashcat-hook install <%s> --endpoint <url> --key <keyID:secret> --app <应用名> [--content none|no_tool_content|full] [--user <邮箱>]\n", strings.Join(install.Tools, "|"))
 		return 2
 	}
 	tool := args[0]
@@ -132,7 +133,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	target, _ := install.TargetFor(tool)
-	res, err := install.Install(target, install.Command(bin, tool), time.Now())
+	res, err := install.Install(target, target.Command(bin), time.Now())
 	if err != nil {
 		fmt.Fprintf(stderr, "写入 hook 配置失败：%v\n", err)
 		return 1
@@ -167,8 +168,33 @@ func nextSteps(tool string) string {
 		return "下一步：在 Codex 里运行 /hooks，信任 Flashcat hook。升级 flashcat-hook 后要重新信任；未信任时 codex exec 会静默跳过这个 hook。"
 	case install.Cursor:
 		return "下一步：Cursor 会自动重新加载 ~/.cursor/hooks.json；没有生效时完全退出并重启 Cursor。"
+	case install.Agy:
+		return "下一步：重启 agy（Antigravity 应用和 IDE 同样读取 ~/.gemini/config/hooks.json，重开即可）；在 agy 里运行 /hooks 可确认 flashcat 的 Stop hook 已加载。"
+	case install.Dsh:
+		t, _ := install.TargetFor(tool)
+		home := filepath.Dir(t.File)
+		return "下一步：DeepSeek Harness 通过实验插件 hooks-claude-code 执行 hooks.json，要在用到的每个 profile 里装一次（下面以 web 为例，换成你启动 dsh 用的 profile；插件版本要和 dsh 一致，命令用 dsh --version 取版本）：\n" +
+			"  " + dshPluginCommand(runtime.GOOS) + "\n" +
+			"再改 " + filepath.Join(home, "profiles", "web", "cordis.patch.yml") + "：新 profile 的这个文件只有注释和一行 []，把 [] 换成下面几行；已有其他条目的，接在末尾；已经挂了 hooks-claude-code 的，把它的 configPath 换成这个文件：\n" +
+			"- insert:\n" +
+			"    - id: hooks-claude-code\n" +
+			"      name: '@deepseek-ai/dsh-hooks-claude-code'\n" +
+			"      config:\n" +
+			"        configPath: " + t.File + "\n" +
+			"重启 dsh 后生效。"
 	}
 	return "下一步：重启 Claude Code（已打开的会话不会加载新 hook）。"
+}
+
+// dshPluginCommand installs the hook bridge at the running dsh's own version.
+// The packages are published in lockstep with dsh, but their npm latest tag
+// lags behind (0.0.1-rc.x), which dsh 0.3 rejects as incompatible.
+func dshPluginCommand(goos string) string {
+	pkgs := `"@deepseek-ai/dsh-hooks-claude-code@$v" "@deepseek-ai/dsh-hook-protocol@$v"`
+	if goos == "windows" {
+		return "$v = dsh --version; dsh plugin --profile web add " + pkgs
+	}
+	return "v=$(dsh --version) && dsh plugin --profile web add " + pkgs
 }
 
 func cmdUninstall(args []string, stdout, stderr io.Writer) int {
@@ -177,7 +203,7 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	purge := fs.Bool("purge", false, "同时删除配置和状态")
 	if err := fs.Parse(rest); err != nil || !validTool(tool) {
-		fmt.Fprintln(stderr, "用法：flashcat-hook uninstall <claude|codex|cursor> [--purge]")
+		fmt.Fprintf(stderr, "用法：flashcat-hook uninstall <%s> [--purge]\n", strings.Join(install.Tools, "|"))
 		return 2
 	}
 	target, _ := install.TargetFor(tool)
@@ -221,6 +247,9 @@ type statusReport struct {
 	Pending      int                   `json:"pending"` // failed events waiting for a retry
 	StateDir     string                `json:"state_dir"`
 	LogFile      string                `json:"log_file"`
+	// SandboxStateDir is where hooks running in DeepSeek Harness's sandbox
+	// keep state and hook.log when StateDir is not writable for them.
+	SandboxStateDir string `json:"sandbox_state_dir,omitempty"`
 }
 
 type statusConfig struct {
@@ -248,6 +277,13 @@ func buildStatus() statusReport {
 		LogFile:    logPath(),
 		LastExport: loadExportRecord(),
 		Pending:    state.Store{Dir: config.StateDir()}.PendingCount(),
+	}
+	if d := sandboxStateDir(); d != "" {
+		r.SandboxStateDir = d
+		r.Pending += state.Store{Dir: d}.PendingCount()
+		if e := readExportRecord(filepath.Join(d, "last_export.json")); e != nil && (r.LastExport == nil || e.Time.After(r.LastExport.Time)) {
+			r.LastExport = e
+		}
 	}
 	cfg, err := config.LoadFile(r.ConfigFile)
 	switch {
@@ -340,6 +376,9 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  待重发 %d 个事件（发送失败，下次任一 hook 调用时自动重发）\n", r.Pending)
 	}
 	fmt.Fprintf(stdout, "\n状态目录  %s\n日志      %s\n", r.StateDir, r.LogFile)
+	if r.SandboxStateDir != "" {
+		fmt.Fprintf(stdout, "沙箱状态目录  %s（dsh 在沙箱里运行 hook，写不了上面的状态目录，状态和 hook.log 在这里）\n", r.SandboxStateDir)
+	}
 	return 0
 }
 

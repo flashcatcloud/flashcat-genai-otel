@@ -22,6 +22,7 @@ func sandbox(t *testing.T) string {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	t.Setenv("DSH_HOME", "")
 	return home
 }
 
@@ -51,6 +52,22 @@ func readFile(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// rootOf is the object holding a tool's event arrays.
+func rootOf(tool string) string {
+	if tool == Agy {
+		return AgyHookName
+	}
+	return "hooks"
+}
+
+// entryCommand is the command of one event-array entry.
+func entryCommand(tool string, e gjson.Result) string {
+	if tool == Cursor || tool == Agy {
+		return e.Get("command").String()
+	}
+	return e.Get("hooks.0.command").String()
 }
 
 func backups(t *testing.T, file string) []string {
@@ -98,6 +115,32 @@ var existing = map[string]string{
   }
 }
 `,
+	Agy: `{
+  "cc-history": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bash ~/cc-history/save.sh",
+        "timeout": 10
+      }
+    ]
+  },
+  "flashcat": {
+    "enabled": true
+  }
+}
+`,
+	Dsh: `{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "bash", "hooks": [ { "type": "command", "command": "~/bin/guard.sh" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "say done" } ] }
+    ]
+  }
+}
+`,
 }
 
 func TestInstallMissingFile(t *testing.T) {
@@ -117,15 +160,24 @@ func TestInstallMissingFile(t *testing.T) {
 				t.Fatalf("invalid JSON: %s", b)
 			}
 			for _, ev := range tg.Events {
-				arr := gjson.Get(b, "hooks."+ev).Array()
+				arr := gjson.Get(b, rootOf(tool)+"."+ev).Array()
 				if len(arr) != 1 {
 					t.Fatalf("%s: %d entries", ev, len(arr))
 				}
-				cmd := arr[0].Get("hooks.0.command").String()
-				if tool == Cursor {
-					cmd = arr[0].Get("command").String()
-				} else if arr[0].Get("hooks.0.type").String() != "command" {
-					t.Errorf("%s: type not command", ev)
+				cmd := entryCommand(tool, arr[0])
+				switch tool {
+				case Cursor:
+				case Agy:
+					if arr[0].Get("type").String() != "command" || arr[0].Get("timeout").Int() != agyTimeout {
+						t.Errorf("%s: entry %s", ev, arr[0].Raw)
+					}
+				default:
+					if arr[0].Get("hooks.0.type").String() != "command" {
+						t.Errorf("%s: type not command", ev)
+					}
+					if timeout := arr[0].Get("hooks.0.timeout"); (tool == Dsh) != timeout.Exists() || (tool == Dsh && timeout.Int() != dshTimeout) {
+						t.Errorf("%s: timeout %s", ev, timeout.Raw)
+					}
 				}
 				if cmd != bin+" hook "+tool {
 					t.Errorf("%s: command %q", ev, cmd)
@@ -134,7 +186,7 @@ func TestInstallMissingFile(t *testing.T) {
 			if tool == Cursor && gjson.Get(b, "version").Int() != 1 {
 				t.Error("cursor file without version 1")
 			}
-			if n := len(gjson.Get(b, "hooks").Map()); n != len(tg.Events) {
+			if n := len(gjson.Get(b, rootOf(tool)).Map()); n != len(tg.Events) {
 				t.Errorf("events = %d, want %d", n, len(tg.Events))
 			}
 			evs, _ := Registered(tg)
@@ -154,7 +206,7 @@ func TestInstallPreservesExistingAndUninstallRestores(t *testing.T) {
 			writeFile(t, tg.File, orig)
 			before := map[string][]string{}
 			for _, ev := range tg.Events {
-				for _, e := range gjson.Get(orig, "hooks."+ev).Array() {
+				for _, e := range gjson.Get(orig, rootOf(tool)+"."+ev).Array() {
 					before[ev] = append(before[ev], e.Raw)
 				}
 			}
@@ -174,13 +226,13 @@ func TestInstallPreservesExistingAndUninstallRestores(t *testing.T) {
 				t.Fatalf("invalid JSON after install:\n%s", b)
 			}
 			// Untouched parts are byte-identical, in order.
-			for _, key := range []string{"model", "permissions", "env", "hooks.PreToolUse", "hooks.afterFileEdit", "version"} {
+			for _, key := range []string{"model", "permissions", "env", "hooks.PreToolUse", "hooks.afterFileEdit", "version", "cc-history", "flashcat.enabled"} {
 				if a, z := gjson.Get(orig, key).Raw, gjson.Get(b, key).Raw; a != z {
 					t.Errorf("%s changed: %q -> %q", key, a, z)
 				}
 			}
 			for _, ev := range tg.Events {
-				arr := gjson.Get(b, "hooks."+ev).Array()
+				arr := gjson.Get(b, rootOf(tool)+"."+ev).Array()
 				if len(arr) != len(before[ev])+1 {
 					t.Fatalf("%s: %d entries, want %d", ev, len(arr), len(before[ev])+1)
 				}
@@ -190,10 +242,7 @@ func TestInstallPreservesExistingAndUninstallRestores(t *testing.T) {
 					}
 				}
 				last := arr[len(arr)-1]
-				cmd := last.Get("hooks.0.command").String()
-				if tool == Cursor {
-					cmd = last.Get("command").String()
-				}
+				cmd := entryCommand(tool, last)
 				if cmd != bin+" hook "+tool {
 					t.Errorf("%s: our entry is not last: %s", ev, last.Raw)
 				}
@@ -412,5 +461,90 @@ func TestTargets(t *testing.T) {
 	}
 	if _, err := TargetFor("vim"); err == nil {
 		t.Error("unknown tool accepted")
+	}
+}
+
+func TestAgyNamedHook(t *testing.T) {
+	home := sandbox(t)
+	tg := target(t, Agy)
+	if tg.File != filepath.Join(home, ".gemini", "config", "hooks.json") || strings.Join(tg.Events, ",") != "Stop" {
+		t.Fatalf("target %+v", tg)
+	}
+	writeFile(t, tg.File, existing[Agy])
+	old := Command("/old/place/flashcat-hook", Agy)
+	if _, err := Install(tg, old, now); err != nil {
+		t.Fatal(err)
+	}
+	// Reinstalling from another path updates our entry in place.
+	if _, err := Install(tg, Command(bin, Agy), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	b := readFile(t, tg.File)
+	arr := gjson.Get(b, "flashcat.Stop").Array()
+	if len(arr) != 1 || arr[0].Get("command").String() != bin+" hook agy" || arr[0].Get("timeout").Int() != agyTimeout {
+		t.Fatalf("flashcat.Stop = %s", gjson.Get(b, "flashcat.Stop").Raw)
+	}
+	if gjson.Get(b, "cc-history").Raw != gjson.Get(existing[Agy], "cc-history").Raw {
+		t.Error("other named hook changed")
+	}
+	// Our command under another hook name is not ours to manage.
+	if IsOurs("bash ~/cc-history/save.sh", Agy) || !IsOurs(bin+" hook agy", Agy) || IsOurs(bin+" hook agyx", Agy) {
+		t.Error("IsOurs")
+	}
+
+	if _, err := Uninstall(tg, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	b = readFile(t, tg.File)
+	if gjson.Get(b, "flashcat.Stop").Exists() || !gjson.Get(b, "flashcat.enabled").Bool() || !gjson.Get(b, "cc-history.Stop").Exists() {
+		t.Errorf("after uninstall: %s", b)
+	}
+
+	// Only our entries: uninstall drops the whole named hook.
+	writeFile(t, tg.File, "{}\n")
+	if _, err := Install(tg, Command(bin, Agy), now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(tg, now.Add(4*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if b := strings.TrimSpace(readFile(t, tg.File)); b != "{}" {
+		t.Errorf("after uninstall: %s", b)
+	}
+
+	writeFile(t, tg.File, `{"flashcat": "x"}`)
+	if _, err := Install(tg, Command(bin, Agy), now.Add(5*time.Second)); err == nil || !strings.Contains(err.Error(), `"flashcat" is not an object`) {
+		t.Errorf("non-object flashcat: %v", err)
+	}
+}
+
+func TestDshTarget(t *testing.T) {
+	home := sandbox(t)
+	tg := target(t, Dsh)
+	if tg.File != filepath.Join(home, ".dsh", "hooks.json") || strings.Join(tg.Events, ",") != "Stop" || tg.Command(bin) != bin+" hook dsh" {
+		t.Fatalf("default target %+v, command %q", tg, tg.Command(bin))
+	}
+	// dsh strips DSH_* from hook environments: a custom DSH_HOME is passed
+	// on the command line.
+	custom := filepath.Join(home, "dsh home")
+	t.Setenv("DSH_HOME", custom)
+	tg = target(t, Dsh)
+	want := bin + ` hook dsh --dsh-home "` + custom + `"`
+	if tg.File != filepath.Join(custom, "hooks.json") || tg.Command(bin) != want {
+		t.Fatalf("custom target %s, command %q", tg.File, tg.Command(bin))
+	}
+	if !IsOurs(want, Dsh) {
+		t.Error("IsOurs with --dsh-home")
+	}
+	if _, err := Install(tg, tg.Command(bin), now); err != nil {
+		t.Fatal(err)
+	}
+	b := readFile(t, tg.File)
+	if got := gjson.Get(b, "hooks.Stop.0.hooks.0"); got.Get("command").String() != want || got.Get("timeout").Int() != dshTimeout {
+		t.Errorf("entry %s", got.Raw)
+	}
+	evs, _ := Registered(tg)
+	if strings.Join(evs, ",") != "Stop" {
+		t.Errorf("registered %v", evs)
 	}
 }
