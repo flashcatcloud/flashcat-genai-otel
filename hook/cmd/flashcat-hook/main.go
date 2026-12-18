@@ -1,5 +1,6 @@
-// Command flashcat-hook sends Claude Code, Codex, Cursor, OpenCode and
-// CodeBuddy sessions to Flashcat AI Agent observability. See ../../CONTRACT.md.
+// Command flashcat-hook sends Claude Code, Codex, Cursor, Antigravity,
+// DeepSeek Harness, OpenCode and CodeBuddy sessions to Flashcat AI Agent
+// observability. See ../../CONTRACT.md.
 package main
 
 import (
@@ -19,15 +20,15 @@ import (
 // version is set by scripts/release.sh via -ldflags.
 var version = "dev"
 
-const usage = `flashcat-hook：把 Claude Code / Codex / Cursor / OpenCode / CodeBuddy 的会话发到 Flashcat AI Agent 可观测
+const usage = `flashcat-hook：把 Claude Code / Codex / Cursor / Antigravity / DeepSeek Harness / OpenCode / CodeBuddy 的会话发到 Flashcat AI Agent 可观测
 
 用法：
-  flashcat-hook install <claude|codex|cursor|opencode|codebuddy> --endpoint <url> --key <keyID:secret> --app <应用名>
+  flashcat-hook install <claude|codex|cursor|agy|dsh|opencode|codebuddy> --endpoint <url> --key <keyID:secret> --app <应用名>
                         [--content none|no_tool_content|full] [--user <邮箱>]
-  flashcat-hook uninstall <claude|codex|cursor|opencode|codebuddy> [--purge]
+  flashcat-hook uninstall <claude|codex|cursor|agy|dsh|opencode|codebuddy> [--purge]
   flashcat-hook status [--json]
   flashcat-hook test
-  flashcat-hook hook <claude|codex|cursor|opencode|codebuddy>  （由编码工具调用，从 stdin 读事件）
+  flashcat-hook hook <claude|codex|cursor|agy|dsh|opencode|codebuddy>  （由编码工具调用，从 stdin 读事件）
   flashcat-hook version
 `
 
@@ -71,6 +72,10 @@ func toolOf(name string) model.Tool {
 		return model.ToolCodex
 	case "cursor":
 		return model.ToolCursor
+	case "agy":
+		return model.ToolAntigravity
+	case "dsh":
+		return model.ToolDeepSeekHarness
 	case "opencode":
 		return model.ToolOpenCode
 	case "codebuddy":
@@ -143,9 +148,11 @@ func saveExportRecord(r exportRecord) {
 	_ = config.WriteFileAtomic(exportRecordPath(), b, 0o600)
 }
 
-func loadExportRecord() *exportRecord {
+func loadExportRecord() *exportRecord { return readExportRecord(exportRecordPath()) }
+
+func readExportRecord(path string) *exportRecord {
 	var r exportRecord
-	b, err := os.ReadFile(exportRecordPath())
+	b, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(b, &r) != nil {
 		return nil
 	}

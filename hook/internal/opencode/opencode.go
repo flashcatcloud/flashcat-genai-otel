@@ -1,5 +1,5 @@
 // Package opencode turns the session snapshots the flashcat OpenCode plugin
-// sends into model.Turns (CONTRACT.md §5.4). OpenCode 2.x has no command
+// sends into model.Turns (CONTRACT.md §5.6). OpenCode 2.x has no command
 // hooks: the plugin, running in the OpenCode service, writes the session's
 // recent messages (and its subagent sessions) to a file at the end of every
 // execution and runs `flashcat-hook hook opencode`. The parser only reads the

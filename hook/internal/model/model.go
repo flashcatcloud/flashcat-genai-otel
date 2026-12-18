@@ -1,6 +1,6 @@
 // Package model is the frozen contract between the per-tool parsers
-// (internal/claude, internal/codex, internal/cursor, internal/opencode,
-// internal/codebuddy) and the core
+// (internal/claude, internal/codex, internal/cursor, internal/antigravity,
+// internal/deepseek, internal/opencode, internal/codebuddy) and the core
 // (state, OTLP encoding, delivery). See ../../CONTRACT.md.
 //
 // Parsers turn hook events and local transcripts into Turns. They never
@@ -18,9 +18,11 @@ import (
 type Tool string
 
 const (
-	ToolClaude Tool = "claude-code"
-	ToolCodex  Tool = "codex"
-	ToolCursor Tool = "cursor"
+	ToolClaude          Tool = "claude-code"
+	ToolCodex           Tool = "codex"
+	ToolCursor          Tool = "cursor"
+	ToolAntigravity     Tool = "antigravity"      // Google Antigravity: agy CLI, app and IDE
+	ToolDeepSeekHarness Tool = "deepseek-harness" // DeepSeek Harness (dsh)
 	// ToolOpenCode is OpenCode, reported by the flashcat plugin it loads.
 	ToolOpenCode Tool = "opencode"
 	// ToolCodeBuddy is Tencent CodeBuddy Code (CLI and IDE share its hooks).

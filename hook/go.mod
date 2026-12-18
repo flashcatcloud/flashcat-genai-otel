@@ -4,6 +4,7 @@ go 1.25.0
 
 require (
 	github.com/gofrs/flock v0.12.1
+	github.com/klauspost/compress v1.20.2
 	github.com/tidwall/gjson v1.20.4
 	github.com/tidwall/sjson v1.2.9
 	go.opentelemetry.io/collector/pdata v1.51.0

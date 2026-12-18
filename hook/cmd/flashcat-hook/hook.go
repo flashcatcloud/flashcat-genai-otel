@@ -8,8 +8,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+
+	"github.com/tidwall/sjson"
 
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/config"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/model"
@@ -20,7 +23,7 @@ import (
 // maxPayload bounds what is read from stdin.
 const maxPayload = 32 << 20
 
-// hookPayload holds the common fields of the three tools' hook events.
+// hookPayload holds the common fields of the tools' hook events.
 type hookPayload struct {
 	Event          string   `json:"hook_event_name"`
 	SessionID      string   `json:"session_id"`
@@ -32,7 +35,30 @@ type hookPayload struct {
 	// ParentAgentID is set by Cursor on a subagent's events (and on
 	// subagentStart/subagentStop): the parent conversation id.
 	ParentAgentID string `json:"parent_agent_id"`
+	// Antigravity sends camelCase (protojson) keys.
+	AgyEvent          string `json:"hookEventName"`
+	AgyConversationID string `json:"conversationId"`
+	AgyTranscriptPath string `json:"transcriptPath"`
 }
+
+// normalize fills the common fields from Antigravity's camelCase keys.
+func (pl *hookPayload) normalize() {
+	if pl.Event == "" {
+		pl.Event = pl.AgyEvent
+	}
+	if pl.ConversationID == "" {
+		pl.ConversationID = pl.AgyConversationID
+	}
+	if pl.TranscriptPath == "" {
+		pl.TranscriptPath = pl.AgyTranscriptPath
+	}
+}
+
+// replyFirst lists the tools that read a JSON reply on stdout: it is
+// written before anything else, so a slow or failing hook cannot block or
+// break them. Antigravity parses hook stdout strictly and logs an error for
+// anything that is not a JSON object.
+var replyFirst = map[string]bool{"cursor": true, "agy": true}
 
 // cursorDraftPrefix marks the placeholder conversation Cursor reports before
 // the first prompt of a new chat; nothing in it belongs to a turn.
@@ -82,7 +108,7 @@ func cmdHook(args []string, stdin io.Reader, stdout io.Writer) (code int) {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic: %v", r)
 		}
-		if tool == "cursor" && !replied {
+		if replyFirst[tool] && !replied {
 			fmt.Fprint(stdout, "{}")
 		}
 		if lg == nil {
@@ -93,13 +119,22 @@ func cmdHook(args []string, stdin io.Reader, stdout io.Writer) (code int) {
 	}()
 
 	raw, rerr := readPayload(tool, args, stdin)
+	if tool == "dsh" {
+		raw = withDshHome(raw, args[1:])
+		useSandboxStateDir()
+	}
 	plErr := json.Unmarshal(raw, &pl)
 	if rerr != nil {
 		plErr = rerr
 	}
-	if tool == "cursor" {
+	pl.normalize()
+	if replyFirst[tool] {
 		// Reply first, before config or anything else (CONTRACT §3.3).
-		fmt.Fprint(stdout, cursorReply(pl.Event))
+		reply := "{}"
+		if tool == "cursor" {
+			reply = cursorReply(pl.Event)
+		}
+		fmt.Fprint(stdout, reply)
 		if f, ok := stdout.(*os.File); ok {
 			_ = f.Sync()
 		}
@@ -168,6 +203,7 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 	if now.IsZero() {
 		now = time.Now()
 	}
+	pl.normalize() // replayed pending payloads come here undecoded
 	ev := model.HookEvent{
 		Tool:           toolOf(tool),
 		Name:           pl.Event,
@@ -234,14 +270,25 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 		out.err = fmt.Errorf("save state: %w", err)
 	}
 
+	// The DeepSeek Harness parser keeps no state: a later Stop sends only its
+	// own turn, so a failed Stop keeps its own pending entry (replayed by its
+	// receive time) instead of the session's single one.
+	pendKey := key
+	switch {
+	case o.replay != nil:
+		pendKey = o.replay.Key
+	case tool == "dsh":
+		pendKey = fmt.Sprintf("%s@%d", key, now.UnixMilli())
+	}
+
 	// Pending entries change under the session lock, so a concurrent replay
 	// of the same session cannot interleave.
 	switch {
 	case sendErr != nil && o.replay != nil:
 		bumpPending(store, *o.replay)
 	case sendErr != nil:
-		pe := state.Pending{Tool: tool, Key: key, Received: now, Attempts: 1, Payload: raw}
-		if old, _ := store.LoadPending(tool, key); old != nil {
+		pe := state.Pending{Tool: tool, Key: pendKey, Received: now, Attempts: 1, Payload: raw}
+		if old, _ := store.LoadPending(tool, pendKey); old != nil {
 			pe.Attempts = old.Attempts + 1
 		}
 		if err := store.SavePending(pe); err != nil {
@@ -250,7 +297,7 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 	case o.replay != nil || len(res.Turns) > 0:
 		// Delivered, or a replay that has nothing left to send (a later event
 		// of the session already delivered it).
-		if err := store.RemovePending(tool, key); err != nil {
+		if err := store.RemovePending(tool, pendKey); err != nil {
 			out.err = errors.Join(out.err, fmt.Errorf("remove pending: %w", err))
 		}
 	}
@@ -258,6 +305,74 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 		out.err = errors.Join(fmt.Errorf("send: %w", sendErr), out.err)
 	}
 	return out
+}
+
+// withDshHome adds the --dsh-home argument of `hook dsh` to the payload as
+// dsh_home: dsh strips DSH_* variables from hook environments, so a
+// non-default DSH_HOME reaches the parser this way, and pending replays of
+// the payload keep it.
+func withDshHome(raw []byte, args []string) []byte {
+	home := ""
+	for i, a := range args {
+		switch {
+		case a == "--dsh-home" && i+1 < len(args):
+			home = args[i+1]
+		case strings.HasPrefix(a, "--dsh-home="):
+			home = strings.TrimPrefix(a, "--dsh-home=")
+		}
+	}
+	if home == "" || !json.Valid(raw) {
+		return raw
+	}
+	if out, err := sjson.SetBytes(raw, "dsh_home", expandHome(home)); err == nil {
+		return out
+	}
+	return raw
+}
+
+// sandboxStateHome is the XDG_STATE_HOME used when the state directory is
+// not writable: DeepSeek Harness runs hooks in its workspace-write sandbox,
+// which only allows writes under the workspace and the temp directories.
+func sandboxStateHome() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("flashcat-hook-%d", os.Getuid()))
+}
+
+// useSandboxStateDir moves state, locks, pending events and hook.log to
+// the temp directory when the state directory cannot be written. The temp
+// directory can be shared (/tmp on Linux), where another user could create
+// ours first and plant symlinks in it, so it is used only when private.
+func useSandboxStateDir() {
+	if runtime.GOOS == "windows" || writableDir(config.StateDir()) {
+		return
+	}
+	home := sandboxStateHome()
+	if err := os.MkdirAll(home, 0o700); err != nil || !privateDir(home) {
+		return
+	}
+	_ = os.Setenv("XDG_STATE_HOME", home)
+}
+
+// sandboxStateDir returns the state directory a sandboxed hook used, ""
+// when there is none.
+func sandboxStateDir() string {
+	d := filepath.Join(sandboxStateHome(), "flashcat-hook")
+	if fi, err := os.Stat(d); err == nil && fi.IsDir() && d != config.StateDir() && privateDir(sandboxStateHome()) {
+		return d
+	}
+	return ""
+}
+
+func writableDir(dir string) bool {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return false
+	}
+	f.Close()
+	_ = os.Remove(f.Name())
+	return true
 }
 
 // expandHome turns a leading "~/" into the home directory.

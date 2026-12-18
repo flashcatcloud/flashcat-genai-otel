@@ -9,7 +9,7 @@ import (
 )
 
 // payload is what the flashcat plugin sends at the end of each OpenCode 2.x
-// execution (CONTRACT §3.5): the session, its recent messages as
+// execution (CONTRACT §3.7): the session, its recent messages as
 // session.context returns them, and the same for every subagent session
 // those messages started.
 type payload struct {

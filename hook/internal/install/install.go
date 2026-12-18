@@ -1,9 +1,9 @@
 // Package install adds and removes flashcat-hook entries in the hook
-// configuration of Claude Code, Codex, Cursor and CodeBuddy (CONTRACT §3).
-// Edits are made with sjson on the original bytes, so other content,
-// formatting and key order are kept; our entries are only appended at the end
-// of each event array. OpenCode has no command hooks: its target is a plugin
-// file that flashcat-hook owns (CONTRACT §3.5).
+// configuration of Claude Code, Codex, Cursor, Antigravity, DeepSeek Harness
+// and CodeBuddy (CONTRACT §3). Edits are made with sjson on the original
+// bytes, so other content, formatting and key order are kept; our entries are
+// only appended at the end of each event array. OpenCode has no command hooks:
+// its target is a plugin file that flashcat-hook owns (CONTRACT §3.7).
 package install
 
 import (
@@ -30,6 +30,8 @@ const (
 	Claude = "claude"
 	Codex  = "codex"
 	Cursor = "cursor"
+	Agy    = "agy" // Google Antigravity (CLI, app and IDE share the file)
+	Dsh    = "dsh" // DeepSeek Harness, through its hooks-claude-code plugin
 	// OpenCode is OpenCode 2.x, through the plugin flashcat-hook writes.
 	OpenCode = "opencode"
 	// CodeBuddy is Tencent CodeBuddy Code; its IDE plugins read the same hooks.
@@ -37,15 +39,29 @@ const (
 )
 
 // Tools lists the supported tools in display order.
-var Tools = []string{Claude, Codex, Cursor, OpenCode, CodeBuddy}
+var Tools = []string{Claude, Codex, Cursor, Agy, Dsh, OpenCode, CodeBuddy}
 
 type style int
 
 const (
 	styleClaude style = iota // {"hooks":{"Ev":[{"hooks":[{"type":"command","command":…}]}]}}
 	styleCursor              // {"version":1,"hooks":{"ev":[{"command":…}]}}
+	styleAgy                 // {"flashcat":{"Stop":[{"type":"command","command":…,"timeout":10}]}}
 	stylePlugin              // a plugin file owned by flashcat-hook (OpenCode)
 )
+
+// AgyHookName is the named hook flashcat-hook owns in Antigravity's
+// hooks.json, whose top-level keys are hook names.
+const AgyHookName = "flashcat"
+
+// agyTimeout is the hook timeout written for Antigravity, in seconds (its
+// default is 30). The hook itself gives up after about 5 seconds.
+const agyTimeout = 10
+
+// dshTimeout is the hook timeout written for DeepSeek Harness, in seconds
+// (its default is 600, and the turn waits for the hook). The hook waits up
+// to 2 seconds for dsh to flush the turn, then sends it.
+const dshTimeout = 10
 
 // Target is one tool's hook configuration file.
 type Target struct {
@@ -56,9 +72,17 @@ type Target struct {
 	// remove our entries from them.
 	legacy []string
 	style  style
+	// timeout is written into Claude style entries when set, in seconds.
+	timeout int
+	// args follow "hook <tool>" in the command (DeepSeek Harness: the
+	// --dsh-home of a non-default DSH_HOME).
+	args string
 	// inbox is where the OpenCode plugin writes session snapshots for the hook.
 	inbox string
 }
+
+// Command is the hook command of t for the binary at bin.
+func (t Target) Command(bin string) string { return Command(bin, t.Tool) + t.args }
 
 // CursorEvents are the Cursor hook events flashcat-hook listens to.
 // subagentStart is not one of them: it is a permission hook (a broken reply
@@ -78,6 +102,9 @@ var OpenCodeEvents = []string{"session.execution.succeeded", "session.execution.
 // TargetFor returns the configuration file and events of a tool:
 // Claude Code ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json (Stop, SessionEnd),
 // Codex ${CODEX_HOME:-~/.codex}/hooks.json (Stop), Cursor ~/.cursor/hooks.json,
+// Antigravity ~/.gemini/config/hooks.json (Stop), DeepSeek Harness
+// ${DSH_HOME:-~/.dsh}/hooks.json (Stop; the configPath of the
+// hooks-claude-code plugin, which the user mounts in a dsh profile),
 // CodeBuddy ${CODEBUDDY_CONFIG_DIR:-~/.codebuddy}/settings.json (Stop,
 // SessionEnd), OpenCode the plugin
 // ${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/opencode}/plugins/flashcat-hook/server.js.
@@ -98,6 +125,20 @@ func TargetFor(tool string) (Target, error) {
 		return Target{Tool: tool, File: filepath.Join(dir, "hooks.json"), Events: []string{"Stop"}, style: styleClaude}, nil
 	case Cursor:
 		return Target{Tool: tool, File: filepath.Join(home, ".cursor", "hooks.json"), Events: CursorEvents, legacy: cursorLegacyEvents, style: styleCursor}, nil
+	case Agy:
+		return Target{Tool: tool, File: filepath.Join(home, ".gemini", "config", "hooks.json"), Events: []string{"Stop"}, style: styleAgy}, nil
+	case Dsh:
+		t := Target{Tool: tool, File: filepath.Join(home, ".dsh", "hooks.json"), Events: []string{"Stop"}, style: styleClaude, timeout: dshTimeout}
+		if dir := strings.TrimSpace(os.Getenv("DSH_HOME")); dir != "" {
+			if abs, err := filepath.Abs(dir); err == nil {
+				dir = abs
+			}
+			t.File = filepath.Join(dir, "hooks.json")
+			// Hooks do not see DSH_HOME (dsh strips DSH_* from their
+			// environment), so the command carries it.
+			t.args = " --dsh-home " + quote(dir)
+		}
+		return t, nil
 	case CodeBuddy:
 		dir := strings.TrimSpace(os.Getenv("CODEBUDDY_CONFIG_DIR"))
 		if dir == "" {
@@ -128,10 +169,14 @@ func OpenCodeInbox() string { return filepath.Join(config.StateDir(), "opencode-
 // Command is the hook command for a tool: the absolute binary path, quoted
 // when it contains spaces, followed by "hook <tool>".
 func Command(bin, tool string) string {
-	if strings.ContainsAny(bin, " \t") {
-		bin = `"` + bin + `"`
+	return quote(bin) + " hook " + tool
+}
+
+func quote(s string) string {
+	if strings.ContainsAny(s, " \t") {
+		return `"` + s + `"`
 	}
-	return bin + " hook " + tool
+	return s
 }
 
 // IsOurs reports whether a hook command is a flashcat-hook entry for tool
@@ -341,6 +386,18 @@ func write(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
+// root is the object holding the event arrays.
+func (t Target) root() string {
+	if t.style == styleAgy {
+		return esc(AgyHookName)
+	}
+	return "hooks"
+}
+
+// flat reports whether event arrays hold handler objects directly instead
+// of {"matcher", "hooks"} groups.
+func (t Target) flat() bool { return t.style == styleCursor || t.style == styleAgy }
+
 // esc escapes an object key for a gjson/sjson path.
 func esc(k string) string {
 	r := strings.NewReplacer(`\`, `\\`, ".", `\.`, "*", `\*`, "?", `\?`, "|", `\|`, "#", `\#`, "@", `\@`)
@@ -349,8 +406,14 @@ func esc(k string) string {
 
 func entryJSON(t Target, command string) string {
 	cmd, _ := json.Marshal(command)
-	if t.style == styleCursor {
+	switch t.style {
+	case styleCursor:
 		return `{"command":` + string(cmd) + `}`
+	case styleAgy:
+		return fmt.Sprintf(`{"type":"command","command":%s,"timeout":%d}`, cmd, agyTimeout)
+	}
+	if t.timeout > 0 {
+		return fmt.Sprintf(`{"hooks":[{"type":"command","command":%s,"timeout":%d}]}`, cmd, t.timeout)
 	}
 	return `{"hooks":[{"type":"command","command":` + string(cmd) + `}]}`
 }
@@ -364,11 +427,11 @@ func fresh(t Target, command string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if b, err = sjson.SetRawBytes(b, "hooks", []byte("{}")); err != nil {
+	if b, err = sjson.SetRawBytes(b, t.root(), []byte("{}")); err != nil {
 		return nil, err
 	}
 	for _, ev := range t.Events {
-		if b, err = sjson.SetRawBytes(b, "hooks."+esc(ev), []byte("["+entryJSON(t, command)+"]")); err != nil {
+		if b, err = sjson.SetRawBytes(b, t.root()+"."+esc(ev), []byte("["+entryJSON(t, command)+"]")); err != nil {
 			return nil, err
 		}
 	}
@@ -384,13 +447,13 @@ type ourRef struct {
 }
 
 func findOurs(t Target, body []byte, ev string) []ourRef {
-	arr := gjson.GetBytes(body, "hooks."+esc(ev))
+	arr := gjson.GetBytes(body, t.root()+"."+esc(ev))
 	if !arr.IsArray() {
 		return nil
 	}
 	var refs []ourRef
 	for gi, g := range arr.Array() {
-		if t.style == styleCursor {
+		if t.flat() {
 			if c := g.Get("command"); c.Type == gjson.String && IsOurs(c.String(), t.Tool) {
 				refs = append(refs, ourRef{group: gi, hook: -1, command: c.String(), alone: true})
 			}
@@ -424,22 +487,22 @@ func addEntries(t Target, body []byte, command string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	hooks := gjson.GetBytes(body, "hooks")
+	hooks := gjson.GetBytes(body, t.root())
 	if !hooks.Exists() {
-		if body, err = sjson.SetRawBytes(body, "hooks", []byte("{}")); err != nil {
+		if body, err = sjson.SetRawBytes(body, t.root(), []byte("{}")); err != nil {
 			return nil, err
 		}
 	} else if !hooks.IsObject() {
-		return nil, errors.New(`"hooks" is not an object`)
+		return nil, fmt.Errorf("%q is not an object", t.rootName())
 	}
 	for _, ev := range t.Events {
-		path := "hooks." + esc(ev)
+		path := t.root() + "." + esc(ev)
 		arr := gjson.GetBytes(body, path)
 		switch {
 		case !arr.Exists():
 			body, err = sjson.SetRawBytes(body, path, []byte("["+entryJSON(t, command)+"]"))
 		case !arr.IsArray():
-			return nil, fmt.Errorf("%q is not an array", "hooks."+ev)
+			return nil, fmt.Errorf("%q is not an array", t.rootName()+"."+ev)
 		default:
 			refs := findOurs(t, body, ev)
 			exact := false
@@ -466,10 +529,18 @@ func addEntries(t Target, body []byte, command string) ([]byte, error) {
 }
 
 func commandPath(t Target, ev string, r ourRef) string {
-	if t.style == styleCursor {
-		return fmt.Sprintf("hooks.%s.%d.command", esc(ev), r.group)
+	if t.flat() {
+		return fmt.Sprintf("%s.%s.%d.command", t.root(), esc(ev), r.group)
 	}
-	return fmt.Sprintf("hooks.%s.%d.hooks.%d.command", esc(ev), r.group, r.hook)
+	return fmt.Sprintf("%s.%s.%d.hooks.%d.command", t.root(), esc(ev), r.group, r.hook)
+}
+
+// rootName is root() unescaped, for messages.
+func (t Target) rootName() string {
+	if t.style == styleAgy {
+		return AgyHookName
+	}
+	return "hooks"
 }
 
 func removeEntries(t Target, body []byte) ([]byte, error) {
@@ -491,23 +562,23 @@ func removeEntriesFrom(t Target, body []byte, events []string) ([]byte, error) {
 				if i > 0 && refs[i-1].group == r.group {
 					continue // the group is removed once, with its first ref
 				}
-				body, err = sjson.DeleteBytes(body, fmt.Sprintf("hooks.%s.%d", esc(ev), r.group))
+				body, err = sjson.DeleteBytes(body, fmt.Sprintf("%s.%s.%d", t.root(), esc(ev), r.group))
 			} else {
-				body, err = sjson.DeleteBytes(body, fmt.Sprintf("hooks.%s.%d.hooks.%d", esc(ev), r.group, r.hook))
+				body, err = sjson.DeleteBytes(body, fmt.Sprintf("%s.%s.%d.hooks.%d", t.root(), esc(ev), r.group, r.hook))
 			}
 			if err != nil {
 				return nil, err
 			}
 		}
-		path := "hooks." + esc(ev)
+		path := t.root() + "." + esc(ev)
 		if arr := gjson.GetBytes(body, path); arr.IsArray() && len(arr.Array()) == 0 {
 			if body, err = sjson.DeleteBytes(body, path); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if h := gjson.GetBytes(body, "hooks"); h.IsObject() && len(h.Map()) == 0 {
-		if body, err = sjson.DeleteBytes(body, "hooks"); err != nil {
+	if h := gjson.GetBytes(body, t.root()); h.IsObject() && len(h.Map()) == 0 {
+		if body, err = sjson.DeleteBytes(body, t.root()); err != nil {
 			return nil, err
 		}
 	}

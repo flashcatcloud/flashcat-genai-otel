@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -837,5 +840,334 @@ func TestCodexOneShotRetry(t *testing.T) {
 func TestRetryBackoff(t *testing.T) {
 	if retryBackoff(2) != 15*time.Second || retryBackoff(3) != 30*time.Second || retryBackoff(40) != 15*time.Minute {
 		t.Fatalf("backoff %v %v %v", retryBackoff(2), retryBackoff(3), retryBackoff(40))
+	}
+}
+
+// agyTranscript copies the single-turn Antigravity fixture into a brain
+// directory and returns the transcript.jsonl path a Stop payload carries.
+func agyTranscript(t *testing.T) (string, string) {
+	t.Helper()
+	const conv = "82ba2d72-7550-4e7d-ba4b-587f8a5b05ca"
+	b, err := os.ReadFile(filepath.Join("../../internal/antigravity/testdata/brain", conv, ".system_generated/logs/transcript_full.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := filepath.Join(t.TempDir(), "antigravity-cli", "brain", conv, ".system_generated", "logs")
+	if err := os.MkdirAll(logs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logs, "transcript_full.jsonl"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(logs, "transcript.jsonl"), conv
+}
+
+func agyStopPayload(conv, path string) string {
+	b, _ := json.Marshal(map[string]any{"conversationId": conv, "rootConversationId": conv, "transcriptPath": path,
+		"workspacePaths": []string{"/work/project"}, "cwd": "/work/project", "hookEventName": "Stop",
+		"terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "executionNum": 0})
+	return string(b)
+}
+
+func TestEndToEndAgy(t *testing.T) {
+	sandbox(t)
+	// Antigravity parses stdout strictly: {} even without configuration.
+	if code, out, _ := exec(t, `{"hookEventName":"Stop"}`, "hook", "agy"); code != 0 || out != "{}" {
+		t.Fatalf("unconfigured: exit %d out %q", code, out)
+	}
+	c, srv := newCollector(t)
+	code, out, errs := exec(t, "", "install", "agy", "--endpoint", srv.URL+"/v1/traces", "--key", "kid_t:secret", "--app", "coding-test", "--user", "dev@example.com")
+	if code != 0 || !strings.Contains(out, "/hooks") {
+		t.Fatalf("install exit %d\n%s\n%s", code, out, errs)
+	}
+	if c.requests() != 1 || spanAttr(c.lastSpans()[0], "gen_ai.agent.name") != "antigravity" {
+		t.Fatalf("probe: %v", c.names)
+	}
+	b, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".gemini", "config", "hooks.json"))
+	if !strings.Contains(string(b), `"flashcat"`) || !strings.Contains(string(b), " hook agy") {
+		t.Fatalf("hooks.json: %s", b)
+	}
+
+	path, conv := agyTranscript(t)
+	if code, out, _ := exec(t, agyStopPayload(conv, path), "hook", "agy"); code != 0 || out != "{}" {
+		t.Fatalf("hook: exit %d out %q", code, out)
+	}
+	if c.requests() != 2 || c.names[1] != "invoke_agent antigravity" {
+		t.Fatalf("hook did not send the turn: %v", c.names)
+	}
+	root := c.lastSpans()[0]
+	if spanAttr(root, "gen_ai.conversation.id") != conv || spanAttr(root, "user.id") != "dev@example.com" {
+		t.Errorf("root attrs: conv %q user %q", spanAttr(root, "gen_ai.conversation.id"), spanAttr(root, "user.id"))
+	}
+	var subagent bool
+	for _, sp := range c.lastSpans() {
+		if sp.Name() == "invoke_agent research" {
+			subagent = true
+		}
+	}
+	if subagent {
+		t.Error("subagent transcript is not in the fixture dir, nothing should be nested")
+	}
+	exec(t, agyStopPayload(conv, path), "hook", "agy")
+	if c.requests() != 2 {
+		t.Fatal("unchanged transcript re-sent")
+	}
+	if code, out, _ := exec(t, "", "status"); code != 0 || !strings.Contains(out, "agy") || !strings.Contains(out, "已注册 Stop") {
+		t.Fatalf("status: %s", out)
+	}
+}
+
+// dshSession lays out the bash-tool fixture as a plain (compression: none)
+// dsh session log whose turn is waiting on its Stop hook: the hook/invoked
+// event is written, turn/end is not.
+func dshSession(t *testing.T, dshHome string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "internal", "deepseek", "testdata", "bash-tool.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(strings.TrimSpace(string(b)), "\n")
+	last := lines[len(lines)-1] // turn/end
+	var e struct {
+		Seq  int   `json:"seq"`
+		Time int64 `json:"time"`
+	}
+	if err := json.Unmarshal([]byte(last), &e); err != nil {
+		t.Fatal(err)
+	}
+	invoked := fmt.Sprintf(`{"type":"hook/invoked","seq":%d,"time":%d,"data":{"turn":1,"point":"Stop","dialect":"claude-code","handlerId":"claude-code:Stop:1"}}`+"\n", e.Seq, e.Time)
+	dir := filepath.Join(dshHome, "sessions", "--work-demo--", "session-bash")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "session.v4.jsonl"), []byte(strings.Join(lines[:len(lines)-1], "")+invoked), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The bridge's npm latest tag is an old release dsh rejects, so the printed
+// command pins both packages to the running dsh's version.
+func TestDshPluginCommandPinsVersion(t *testing.T) {
+	pkgs := ` add "@deepseek-ai/dsh-hooks-claude-code@$v" "@deepseek-ai/dsh-hook-protocol@$v"`
+	for goos, want := range map[string]string{
+		"darwin":  "v=$(dsh --version) && dsh plugin --profile web" + pkgs,
+		"linux":   "v=$(dsh --version) && dsh plugin --profile web" + pkgs,
+		"windows": "$v = dsh --version; dsh plugin --profile web" + pkgs,
+	} {
+		if got := dshPluginCommand(goos); got != want {
+			t.Errorf("%s:\n got %s\nwant %s", goos, got, want)
+		}
+	}
+	if s := nextSteps("dsh"); !strings.Contains(s, dshPluginCommand(runtime.GOOS)) || !strings.Contains(s, "把 [] 换成下面几行") {
+		t.Fatalf("nextSteps:\n%s", s)
+	}
+}
+
+const dshStopPayload = `{"session_id":"session-bash","transcript_path":"","hook_event_name":"Stop","stop_hook_active":false,"cwd":"/work/demo"}`
+
+func TestEndToEndDsh(t *testing.T) {
+	home := sandbox(t)
+	dshHome := filepath.Join(home, "my dsh")
+	t.Setenv("DSH_HOME", dshHome)
+	c, srv := newCollector(t)
+	code, out, errs := exec(t, "", "install", "dsh", "--endpoint", srv.URL+"/v1/traces", "--key", "kid_t:secret", "--app", "coding-test", "--user", "dev@example.com")
+	if code != 0 || !strings.Contains(out, "dsh-hooks-claude-code") || !strings.Contains(out, "configPath: "+filepath.Join(dshHome, "hooks.json")) {
+		t.Fatalf("install exit %d\n%s\n%s", code, out, errs)
+	}
+	if c.requests() != 1 || spanAttr(c.lastSpans()[0], "gen_ai.agent.name") != "deepseek-harness" {
+		t.Fatalf("probe: %v", c.names)
+	}
+	b, _ := os.ReadFile(filepath.Join(dshHome, "hooks.json"))
+	if !strings.Contains(string(b), `hook dsh --dsh-home \"`+dshHome+`\"`) {
+		t.Fatalf("hooks.json: %s", b)
+	}
+
+	// The hook runs without DSH_HOME: dsh strips DSH_* from hook environments.
+	t.Setenv("DSH_HOME", "")
+	dshSession(t, dshHome)
+	start := time.Now()
+	if code, out, _ := exec(t, dshStopPayload, "hook", "dsh", "--dsh-home", dshHome); code != 0 || out != "" {
+		t.Fatalf("hook: exit %d out %q (dsh reads stdout as a hook decision)", code, out)
+	}
+	if time.Since(start) > time.Second {
+		t.Errorf("the Stop event was on disk, the hook must not wait")
+	}
+	if c.requests() != 2 || c.names[1] != "invoke_agent deepseek-harness" {
+		t.Fatalf("hook did not send the turn: %v", c.names)
+	}
+	root := c.lastSpans()[0]
+	if spanAttr(root, "gen_ai.conversation.id") != "session-bash" || spanAttr(root, "user.id") != "dev@example.com" {
+		t.Errorf("root attrs: conv %q user %q", spanAttr(root, "gen_ai.conversation.id"), spanAttr(root, "user.id"))
+	}
+	var provider string
+	for _, sp := range c.lastSpans() {
+		if v, ok := sp.Attributes().Get("gen_ai.provider.name"); ok {
+			provider = v.AsString()
+		}
+	}
+	if provider != "deepseek" {
+		t.Errorf("provider %q", provider)
+	}
+	t.Setenv("DSH_HOME", dshHome) // the user's shell
+	if code, out, _ := exec(t, "", "status"); code != 0 || !strings.Contains(out, "dsh") || !strings.Contains(out, "已注册 Stop") {
+		t.Fatalf("status: %s", out)
+	}
+}
+
+func TestDshSandboxedStateDir(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs an unwritable directory")
+	}
+	home := sandbox(t)
+	t.Setenv("TMPDIR", filepath.Join(home, "tmp"))
+	os.MkdirAll(filepath.Join(home, "tmp"), 0o700)
+	c, srv := newCollector(t)
+	if code, out, errs := exec(t, "", "install", "dsh", "--endpoint", srv.URL+"/v1/traces", "--key", "kid_t:secret", "--app", "coding-test"); code != 0 {
+		t.Fatalf("install exit %d\n%s\n%s", code, out, errs)
+	}
+	dshSession(t, filepath.Join(home, ".dsh"))
+	// dsh's workspace-write sandbox: the state directory is read-only for
+	// the hook, the temp directory is writable.
+	stateDir := config.StateDir()
+	if err := os.Chmod(stateDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(stateDir, 0o700) })
+	if code, _, _ := exec(t, dshStopPayload, "hook", "dsh"); code != 0 || c.requests() != 2 {
+		t.Fatalf("hook exit %d, requests %d", code, c.requests())
+	}
+	sandboxed := filepath.Join(home, "tmp", fmt.Sprintf("flashcat-hook-%d", os.Getuid()), "flashcat-hook")
+	if b, err := os.ReadFile(filepath.Join(sandboxed, "hook.log")); err != nil || !strings.Contains(string(b), "tool=dsh event=Stop turns=1") {
+		t.Fatalf("sandboxed hook.log: %v %s", err, b)
+	}
+	os.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state")) // the hook moved it in-process
+	if code, out, _ := exec(t, "", "status"); code != 0 || !strings.Contains(out, sandboxed) || !strings.Contains(out, "dsh Stop") {
+		t.Fatalf("status: %s", out)
+	}
+}
+
+// The temp directory can be shared (/tmp on Linux): a sandbox directory that
+// others can write, or a symlink planted in its place, is not used.
+func TestDshSandboxedStateDirMustBePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs an unwritable directory")
+	}
+	for _, name := range []string{"open", "symlink"} {
+		t.Run(name, func(t *testing.T) {
+			home := sandbox(t)
+			tmp := filepath.Join(home, "tmp")
+			t.Setenv("TMPDIR", tmp)
+			planted := filepath.Join(tmp, fmt.Sprintf("flashcat-hook-%d", os.Getuid()))
+			target := filepath.Join(home, "elsewhere")
+			for _, d := range []string{tmp, target} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			watched := target
+			if name == "open" {
+				watched = planted
+				if err := os.Mkdir(planted, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(planted, 0o777); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Symlink(target, planted); err != nil {
+				t.Fatal(err)
+			}
+			_, srv := newCollector(t)
+			if code, out, errs := exec(t, "", "install", "dsh", "--endpoint", srv.URL+"/v1/traces", "--key", "kid_t:secret", "--app", "coding-test"); code != 0 {
+				t.Fatalf("install exit %d\n%s\n%s", code, out, errs)
+			}
+			dshSession(t, filepath.Join(home, ".dsh"))
+			stateDir := config.StateDir()
+			if err := os.Chmod(stateDir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(stateDir, 0o700) })
+			exec(t, dshStopPayload, "hook", "dsh")
+			if got := os.Getenv("XDG_STATE_HOME"); got != filepath.Join(home, ".local", "state") {
+				t.Fatalf("XDG_STATE_HOME moved to %s", got)
+			}
+			if entries, err := os.ReadDir(watched); err != nil || len(entries) != 0 {
+				t.Fatalf("%s: %v %v", watched, err, entries)
+			}
+		})
+	}
+}
+
+// A later Stop of a dsh session sends only its own turn (the parser keeps no
+// state), so it must not drop the pending event of an earlier failed Stop.
+func TestDshFailedStopReplayedAfterLaterStop(t *testing.T) {
+	home := sandbox(t)
+	c, srv := newCollector(t)
+	if code, out, errs := exec(t, "", "install", "dsh", "--endpoint", srv.URL+"/v1/traces", "--key", "kid_t:secret", "--app", "coding-test"); code != 0 {
+		t.Fatalf("install exit %d\n%s\n%s", code, out, errs)
+	}
+	b, err := os.ReadFile(filepath.Join("..", "..", "internal", "deepseek", "testdata", "turns.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(strings.TrimSpace(string(b)), "\n")
+	dir := filepath.Join(home, ".dsh", "sessions", "--work-demo--", "session-turns")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "session.v4.jsonl")
+	// The replay picks its turn by receive time: move the rows around the
+	// real clock, turn 1 before its Stop is received, the rest after.
+	envelope := regexp.MustCompile(`^(\{"type":"[^"]+","seq":\d+,"time":)\d+`)
+	retime := func(rows []string, first int64) string {
+		var sb strings.Builder
+		for i, r := range rows {
+			sb.WriteString(envelope.ReplaceAllString(r, fmt.Sprintf("${1}%d", first+int64(i))))
+		}
+		return sb.String()
+	}
+	payload := `{"session_id":"session-turns","transcript_path":"","hook_event_name":"Stop","stop_hook_active":false,"cwd":"/work/demo"}`
+	traceIDs := func(i int) []string {
+		var ids []string
+		td := c.traces[i]
+		for a := 0; a < td.ResourceSpans().Len(); a++ {
+			ss := td.ResourceSpans().At(a).ScopeSpans()
+			for b := 0; b < ss.Len(); b++ {
+				for k := 0; k < ss.At(b).Spans().Len(); k++ {
+					if sp := ss.At(b).Spans().At(k); sp.ParentSpanID().IsEmpty() {
+						ids = append(ids, sp.TraceID().String())
+					}
+				}
+			}
+		}
+		return ids
+	}
+
+	// Turn 1's Stop is running (the log ends at its hook/invoked); delivery fails.
+	part1 := lines[:20]
+	head := retime(part1, time.Now().UnixMilli()-100-int64(len(part1)))
+	os.WriteFile(logPath, []byte(head), 0o600)
+	c.status.Store(503)
+	exec(t, payload, "hook", "dsh")
+	store := state.Store{Dir: config.StateDir()}
+	if c.requests() != 2 || store.PendingCount() != 1 {
+		t.Fatalf("after the failed Stop: requests %d, pending %d", c.requests(), store.PendingCount())
+	}
+	lost := traceIDs(1)
+
+	// Turn 2 failed (no Stop) and turn 3 reached its Stop; delivery works again.
+	os.WriteFile(logPath, []byte(head+retime(lines[20:], time.Now().UnixMilli()+1)+"\n"), 0o600)
+	time.Sleep(100 * time.Millisecond)
+	c.status.Store(200)
+	exec(t, payload, "hook", "dsh")
+	delivered := map[string]bool{}
+	for i := 2; i < c.requests(); i++ {
+		if c.ok[i] {
+			for _, id := range traceIDs(i) {
+				delivered[id] = true
+			}
+		}
+	}
+	if len(lost) != 1 || !delivered[lost[0]] || len(delivered) != 3 || store.PendingCount() != 0 {
+		t.Fatalf("turn 1 delivered %v, traces %d, pending %d", len(lost) == 1 && delivered[lost[0]], len(delivered), store.PendingCount())
 	}
 }

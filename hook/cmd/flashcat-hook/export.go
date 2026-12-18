@@ -12,9 +12,11 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/antigravity"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/claude"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/codebuddy"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/config"
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/deepseek"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/model"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/opencode"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/otlp"
@@ -68,6 +70,10 @@ func cmdExport(args []string, stdout, stderr io.Writer) int {
 	switch tool { // whole transcript, not just the latest turn
 	case "claude":
 		parser = claude.NewBackfill()
+	case "agy":
+		parser = antigravity.NewBackfill()
+	case "dsh":
+		parser = deepseek.NewBackfill()
 	case "codebuddy":
 		parser = codebuddy.NewBackfill()
 	case "opencode":
@@ -128,7 +134,7 @@ func finalEventName(tool string) string {
 	switch tool {
 	case "cursor":
 		return "sessionEnd"
-	case "codex":
+	case "codex", "agy", "dsh":
 		return "Stop"
 	case "opencode":
 		return "session.execution.succeeded"

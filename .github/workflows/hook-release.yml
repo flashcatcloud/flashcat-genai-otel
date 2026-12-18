@@ -35,4 +35,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" hook/dist/"$GITHUB_REF_NAME"/* \
             --verify-tag --latest=false \
             --title "flashcat-hook ${GITHUB_REF_NAME#hook-v}" \
-            --notes "flashcat-hook ${GITHUB_REF_NAME#hook-v}. Install: curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh | sh -s -- <claude|codex|cursor|opencode|codebuddy> --endpoint <url> --key <keyID:secret> --app <app>"
+            --notes "flashcat-hook ${GITHUB_REF_NAME#hook-v}. Install: curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh | sh -s -- <claude|codex|cursor|agy|dsh|opencode|codebuddy> --endpoint <url> --key <keyID:secret> --app <app>"

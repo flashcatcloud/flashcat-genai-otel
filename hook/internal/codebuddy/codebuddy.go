@@ -1,5 +1,5 @@
 // Package codebuddy parses Tencent CodeBuddy Code transcripts into
-// model.Turns (CONTRACT.md §5.5). CodeBuddy's hooks and transcript layout
+// model.Turns (CONTRACT.md §5.7). CodeBuddy's hooks and transcript layout
 // follow Claude Code's, but each transcript line is an OpenAI Agents SDK item
 // (message / function_call / function_call_result / reasoning) instead of a
 // Claude Code record. It only reads files; state goes back to the core

@@ -5,7 +5,7 @@
 #
 # -BaseUrl is a base WITHOUT the version; the script appends /hook-v@VERSION@.
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('claude', 'codex', 'cursor', 'opencode', 'codebuddy')][string]$Tool,
+    [Parameter(Mandatory = $true)][ValidateSet('claude', 'codex', 'cursor', 'agy', 'dsh', 'opencode', 'codebuddy')][string]$Tool,
     [string]$Endpoint,
     [string]$Key,
     [string]$App,
