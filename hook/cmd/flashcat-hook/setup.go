@@ -56,7 +56,7 @@ func executable() (string, error) {
 
 func cmdInstall(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || !validTool(args[0]) {
-		fmt.Fprintln(stderr, "用法：flashcat-hook install <claude|codex|cursor> --endpoint <url> --key <keyID:secret> --app <应用名> [--content none|no_tool_content|full] [--user <邮箱>]")
+		fmt.Fprintf(stderr, "用法：flashcat-hook install <%s> --endpoint <url> --key <keyID:secret> --app <应用名> [--content none|no_tool_content|full] [--user <邮箱>]\n", strings.Join(install.Tools, "|"))
 		return 2
 	}
 	tool := args[0]
@@ -137,10 +137,14 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "写入 hook 配置失败：%v\n", err)
 		return 1
 	}
-	switch res.Action {
-	case install.Created:
+	switch {
+	case tool == install.OpenCode && res.Action != install.Unchanged:
+		fmt.Fprintf(stdout, "已写入 OpenCode 插件 %s（每轮执行结束时上报）\n", res.File)
+	case tool == install.OpenCode:
+		fmt.Fprintf(stdout, "OpenCode 插件 %s 已是最新，未改动\n", res.File)
+	case res.Action == install.Created:
 		fmt.Fprintf(stdout, "已新建 %s 并注册 hook（%s）\n", res.File, strings.Join(target.Events, "、"))
-	case install.Updated:
+	case res.Action == install.Updated:
 		fmt.Fprintf(stdout, "已在 %s 注册 hook（%s），原文件备份为 %s\n", res.File, strings.Join(target.Events, "、"), res.Backup)
 	default:
 		fmt.Fprintf(stdout, "%s 里已有 hook，未改动\n", res.File)
@@ -167,6 +171,10 @@ func nextSteps(tool string) string {
 		return "下一步：在 Codex 里运行 /hooks，信任 Flashcat hook。升级 flashcat-hook 后要重新信任；未信任时 codex exec 会静默跳过这个 hook。"
 	case install.Cursor:
 		return "下一步：Cursor 会自动重新加载 ~/.cursor/hooks.json；没有生效时完全退出并重启 Cursor。"
+	case install.OpenCode:
+		return "下一步：OpenCode 2.x 会自动加载新插件；没有生效时运行 opencode service restart。OpenCode 1.x（opencode-ai）不加载这个插件。"
+	case install.CodeBuddy:
+		return "下一步：重启 CodeBuddy（已打开的会话不会加载新 hook）；CodeBuddy IDE 和 VS Code、JetBrains 插件读同一份 hook 配置，重开即可。"
 	}
 	return "下一步：重启 Claude Code（已打开的会话不会加载新 hook）。"
 }
@@ -177,7 +185,7 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	purge := fs.Bool("purge", false, "同时删除配置和状态")
 	if err := fs.Parse(rest); err != nil || !validTool(tool) {
-		fmt.Fprintln(stderr, "用法：flashcat-hook uninstall <claude|codex|cursor> [--purge]")
+		fmt.Fprintf(stderr, "用法：flashcat-hook uninstall <%s> [--purge]\n", strings.Join(install.Tools, "|"))
 		return 2
 	}
 	target, _ := install.TargetFor(tool)
@@ -186,9 +194,12 @@ func cmdUninstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "移除 hook 失败：%v\n", err)
 		return 1
 	}
-	if res.Action == install.Updated {
+	switch res.Action {
+	case install.Updated:
 		fmt.Fprintf(stdout, "已从 %s 移除 flashcat-hook，原文件备份为 %s\n", res.File, res.Backup)
-	} else {
+	case install.Removed:
+		fmt.Fprintf(stdout, "已删除 flashcat-hook 插件 %s\n", res.File)
+	default:
 		fmt.Fprintf(stdout, "%s 里没有 flashcat-hook 的条目\n", res.File)
 	}
 	if *purge {
@@ -324,7 +335,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		if ts.Error != "" {
 			mark += "（" + ts.Error + "）"
 		}
-		fmt.Fprintf(stdout, "  %-7s %s  %s\n", t, mark, ts.File)
+		fmt.Fprintf(stdout, "  %-9s %s  %s\n", t, mark, ts.File)
 	}
 	fmt.Fprintln(stdout, "\n最近一次上报")
 	if e := r.LastExport; e != nil {

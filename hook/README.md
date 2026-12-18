@@ -1,19 +1,19 @@
 # flashcat-hook
 
-Send Claude Code, Codex, and Cursor sessions to Flashcat for AI agent observability. At the end of each turn, a hook reads the coding tool's local session transcript (or hook events for Cursor), creates spans using OTel GenAI semantic conventions, and sends them to the Flashcat ingest gateway over OTLP. The standalone binary runs without Node.js or Python.
+Send Claude Code, Codex, Cursor, OpenCode, and CodeBuddy sessions to Flashcat for AI agent observability. At the end of each turn, a hook reads the coding tool's local session transcript (hook events for Cursor, a session snapshot from the flashcat plugin for OpenCode), creates spans using OTel GenAI semantic conventions, and sends them to the Flashcat ingest gateway over OTLP. The standalone binary runs without Node.js or Python.
 
-> The Claude Code, Codex, and Cursor parsers are currently integrated. Cursor capture is limited to agents running in the local IDE or CLI because cloud and background agents skip user hooks.
+> The Claude Code, Codex, Cursor, OpenCode, and CodeBuddy parsers are integrated. Cursor capture is limited to agents running in the local IDE or CLI because cloud and background agents skip user hooks. OpenCode support covers OpenCode 2.x (`@opencode/cli`); OpenCode 1.x (`opencode-ai`) uses another plugin API and is not supported. The CodeBuddy parser was written from the CodeBuddy Code 2.191 bundle without a recorded session, and the CodeBuddy IDE's transcript format is unverified.
 
 ## Installation
 
-Copy the installation command from “Connect Claude Code / Codex / Cursor” on the onboarding page. It looks like this.
+Copy the installation command from “Connect Claude Code, Codex and other coding tools” on the onboarding page. It looks like this.
 
 ```bash
 curl -fsSL https://github.com/flashcatcloud/flashcat-genai-otel/releases/download/hook-v<version>/install.sh | sh -s -- \
   claude --endpoint https://<gateway>/v1/traces --key <keyID:secret> --app coding-<name>
 ```
 
-- The first argument selects the tool, `claude`, `codex`, or `cursor`. All three tools can share an application and are distinguished by `agent_name`.
+- The first argument selects the tool: `claude`, `codex`, `cursor`, `opencode`, or `codebuddy`. All tools can share an application and are distinguished by `agent_name`.
 - `--content none|no_tool_content|full` sets the content level. The default is `none` (see below).
 - `--user <email>` sets the user identifier. If omitted, it defaults to `git config user.email` (the signed-in email for Cursor).
 - `--base-url <url>` sets the **unversioned base URL** for downloads. The script appends `/hook-v<version>/`. For networks in China or internal networks, an administrator can configure this in settings and the onboarding page will include it automatically.
@@ -36,6 +36,8 @@ If you already have the binary, run `flashcat-hook install claude --endpoint ...
 | Claude Code | Restart Claude Code. Only newly opened sessions load the new hooks |
 | Codex | Run `/hooks` in Codex and trust the Flashcat hook. **Trust the hook again after upgrading flashcat-hook.** `codex exec` silently skips untrusted hooks |
 | Cursor | Cursor watches `~/.cursor/hooks.json` and reloads it automatically. If the hook fails to load, quit Cursor completely and reopen it |
+| OpenCode | OpenCode 2.x loads the new plugin automatically. If nothing arrives, run `opencode service restart` |
+| CodeBuddy | Restart CodeBuddy. Only newly opened sessions load the new hooks. The CodeBuddy IDE and the VS Code / JetBrains plugins read the same hooks |
 
 ## Installation changes
 
@@ -45,6 +47,8 @@ If you already have the binary, run `flashcat-hook install claude --endpoint ...
 | `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` | Appends a `<absolute path to binary> hook claude` entry **to the end** of each of the `hooks.Stop` and `hooks.SessionEnd` arrays |
 | `${CODEX_HOME:-~/.codex}/hooks.json` | Appends a `... hook codex` entry to `hooks.Stop`. It leaves `config.toml` intact |
 | `~/.cursor/hooks.json` | Appends a `{"command": "... hook cursor"}` entry to each of `beforeSubmitPrompt`, `afterAgentResponse`, `postToolUse`, `postToolUseFailure`, `subagentStop`, `stop`, and `sessionEnd`. If the file is missing, it creates it with `"version": 1` |
+| `${OPENCODE_CONFIG_DIR:-~/.config/opencode}/plugins/flashcat-hook/server.js` | Writes the flashcat plugin (owned by flashcat-hook, rewritten on reinstall, deleted on uninstall). At the end of each execution it writes a session snapshot to `<state>/opencode-inbox/` and runs `... hook opencode --payload <file>`, which deletes it. `opencode.json` is left intact |
+| `${CODEBUDDY_CONFIG_DIR:-~/.codebuddy}/settings.json` | Appends a `... hook codebuddy` entry to `hooks.Stop` and `hooks.SessionEnd`, as for Claude Code |
 
 - Installation appends entries to the original file, preserving its formatting and existing hooks in their original order. Codex tracks trust by array position. Before editing, installation copies the original file to `<file>.bak-<YYYYmmddHHMMSS>`.
 - If the file is a symbolic link (for example, when managed by a dotfiles setup), installation edits the target and preserves the link.
@@ -65,7 +69,7 @@ Individual attributes longer than 20,000 characters are truncated, and the span 
 
 Each turn produces one trace. Under the root span `invoke_agent claude-code` are model calls (`chat <model>`, with token counts, cached token counts, and provider) and tool calls (`execute_tool <tool name>`). A subagent appears as `invoke_agent <type>` under the corresponding tool span. Each span carries the session ID, `user.id`, repository (`flashcat.tag.repo`, taken from the Git remote URL), and branch. Trace and span IDs are derived deterministically from the session and turn, so resending a turn produces no duplicates.
 
-- **When turns are sent.** Claude Code sends each turn when it ends (`Stop`). If background agents are still running, it waits until all have reported back or sends the turn when the session ends (`SessionEnd`).
+- **When turns are sent.** Claude Code sends each turn when it ends (`Stop`). If background agents are still running, it waits until all have reported back or sends the turn when the session ends (`SessionEnd`). OpenCode sends a turn when its execution ends; when a subagent it started is still running, the turn is sent after the subagent wakes the parent up and the parent goes idle again (or when the next prompt starts). A compaction in the middle of an OpenCode turn drops the steps before it, because the plugin API returns only messages after the last compaction.
 - **Installation during an active session.** The first hook invocation sends only the most recent turn. Earlier turns are skipped.
 - **Retries.** A send failure leaves the session's progress unchanged. The next hook invocation for that session resends the failed turn along with any new turns. Failed events are also saved in `pending/` under the state directory. After a successful send, a hook invocation from **any** session replays these events in chronological order for up to about 2 seconds. Replay stops on failure, and consecutive failures increase the retry delay. This preserves single-turn sessions such as `codex exec` and `claude -p`. Events older than 7 days or with 50 failed attempts are dropped and logged. `status` shows the number of pending events.
 - **Effect on coding tools.** The `hook` subcommand always exits with code 0 and logs any errors. Its total timeout is 3 seconds.
@@ -74,9 +78,9 @@ Each turn produces one trace. Under the root span `invoke_agent claude-code` are
 
 | Command | Description |
 |---|---|
-| `flashcat-hook status [--json]` | Shows the configuration (with the key masked), hook registration for each of the three tools, the time and result of the last export, and the log path |
+| `flashcat-hook status [--json]` | Shows the configuration (with the key masked), hook registration for each tool, the time and result of the last export, and the log path |
 | `flashcat-hook test` | Sends a test probe using the current configuration. Exits with 0 on success or 1 on failure. A successful probe lights up “Ingest gateway” on the onboarding page |
-| `flashcat-hook uninstall <tool> [--purge]` | Removes only the Flashcat hook entries. The configuration is kept because the other two tools may still use it. `--purge` also deletes the configuration and state directory |
+| `flashcat-hook uninstall <tool> [--purge]` | Removes only the Flashcat hook entries (for OpenCode, the plugin). The configuration is kept because other tools may still use it. `--purge` also deletes the configuration and state directory |
 | `flashcat-hook version` | Shows the version |
 
 ## Environment variables

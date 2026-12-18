@@ -9,7 +9,7 @@ This monorepo contains the Flashcat GenAI OTel SDK for AI agent observability. E
 | `js/` | `@flashcat/genai-otel` (npm), Node.js ≥ 22.15 |
 | `go/` | `github.com/flashcatcloud/flashcat-genai-otel/go`, with three submodules, `instrumentation/openai`, `instrumentation/eino`, and `instrumentation/mcp` |
 | `java/` | `cloud.flashcat:flashcat-genai-otel` and the OTel Java Agent extension JAR |
-| `hook/` | `flashcat-hook` uses hooks in Claude Code, Codex, and Cursor to send coding tool sessions to Flashcat. It is released separately under the tag `hook-vX.Y.Z` |
+| `hook/` | `flashcat-hook` uses hooks in Claude Code, Codex, Cursor, and CodeBuddy, and a plugin in OpenCode, to send coding tool sessions to Flashcat. It is released separately under the tag `hook-vX.Y.Z` |
 
 See each language directory's README for usage. See [RELEASING.md](RELEASING.md) for Python publishing, GitHub Releases installation, and Go module tags.
 

@@ -1,11 +1,14 @@
 // Package install adds and removes flashcat-hook entries in the hook
-// configuration of Claude Code, Codex and Cursor (CONTRACT §3). Edits are made
-// with sjson on the original bytes, so other content, formatting and key order
-// are kept; our entries are only appended at the end of each event array.
+// configuration of Claude Code, Codex, Cursor and CodeBuddy (CONTRACT §3).
+// Edits are made with sjson on the original bytes, so other content,
+// formatting and key order are kept; our entries are only appended at the end
+// of each event array. OpenCode has no command hooks: its target is a plugin
+// file that flashcat-hook owns (CONTRACT §3.5).
 package install
 
 import (
 	"bytes"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +21,8 @@ import (
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/config"
 )
 
 // Tool names as used on the command line.
@@ -25,16 +30,21 @@ const (
 	Claude = "claude"
 	Codex  = "codex"
 	Cursor = "cursor"
+	// OpenCode is OpenCode 2.x, through the plugin flashcat-hook writes.
+	OpenCode = "opencode"
+	// CodeBuddy is Tencent CodeBuddy Code; its IDE plugins read the same hooks.
+	CodeBuddy = "codebuddy"
 )
 
 // Tools lists the supported tools in display order.
-var Tools = []string{Claude, Codex, Cursor}
+var Tools = []string{Claude, Codex, Cursor, OpenCode, CodeBuddy}
 
 type style int
 
 const (
 	styleClaude style = iota // {"hooks":{"Ev":[{"hooks":[{"type":"command","command":…}]}]}}
 	styleCursor              // {"version":1,"hooks":{"ev":[{"command":…}]}}
+	stylePlugin              // a plugin file owned by flashcat-hook (OpenCode)
 )
 
 // Target is one tool's hook configuration file.
@@ -46,6 +56,8 @@ type Target struct {
 	// remove our entries from them.
 	legacy []string
 	style  style
+	// inbox is where the OpenCode plugin writes session snapshots for the hook.
+	inbox string
 }
 
 // CursorEvents are the Cursor hook events flashcat-hook listens to.
@@ -59,9 +71,16 @@ var CursorEvents = []string{
 // cursorLegacyEvents were registered by earlier versions.
 var cursorLegacyEvents = []string{"subagentStart"}
 
+// OpenCodeEvents are the OpenCode events the plugin acts on: the end of an
+// execution, however it ended.
+var OpenCodeEvents = []string{"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
+
 // TargetFor returns the configuration file and events of a tool:
 // Claude Code ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json (Stop, SessionEnd),
-// Codex ${CODEX_HOME:-~/.codex}/hooks.json (Stop), Cursor ~/.cursor/hooks.json.
+// Codex ${CODEX_HOME:-~/.codex}/hooks.json (Stop), Cursor ~/.cursor/hooks.json,
+// CodeBuddy ${CODEBUDDY_CONFIG_DIR:-~/.codebuddy}/settings.json (Stop,
+// SessionEnd), OpenCode the plugin
+// ${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/opencode}/plugins/flashcat-hook/server.js.
 func TargetFor(tool string) (Target, error) {
 	home, _ := os.UserHomeDir()
 	switch tool {
@@ -79,9 +98,32 @@ func TargetFor(tool string) (Target, error) {
 		return Target{Tool: tool, File: filepath.Join(dir, "hooks.json"), Events: []string{"Stop"}, style: styleClaude}, nil
 	case Cursor:
 		return Target{Tool: tool, File: filepath.Join(home, ".cursor", "hooks.json"), Events: CursorEvents, legacy: cursorLegacyEvents, style: styleCursor}, nil
+	case CodeBuddy:
+		dir := strings.TrimSpace(os.Getenv("CODEBUDDY_CONFIG_DIR"))
+		if dir == "" {
+			dir = filepath.Join(home, ".codebuddy")
+		}
+		return Target{Tool: tool, File: filepath.Join(dir, "settings.json"), Events: []string{"Stop", "SessionEnd"}, style: styleClaude}, nil
+	case OpenCode:
+		dir := strings.TrimSpace(os.Getenv("OPENCODE_CONFIG_DIR"))
+		if dir == "" {
+			base := os.Getenv("XDG_CONFIG_HOME")
+			if base == "" || !filepath.IsAbs(base) {
+				base = filepath.Join(home, ".config")
+			}
+			dir = filepath.Join(base, "opencode")
+		}
+		return Target{
+			Tool: tool, File: filepath.Join(dir, "plugins", "flashcat-hook", "server.js"), Events: OpenCodeEvents,
+			style: stylePlugin, inbox: OpenCodeInbox(),
+		}, nil
 	}
-	return Target{}, fmt.Errorf("unknown tool %q (want claude, codex or cursor)", tool)
+	return Target{}, fmt.Errorf("unknown tool %q (want %s)", tool, strings.Join(Tools, ", "))
 }
+
+// OpenCodeInbox is the private directory the OpenCode plugin writes session
+// snapshots to; `hook opencode --payload` reads and deletes them.
+func OpenCodeInbox() string { return filepath.Join(config.StateDir(), "opencode-inbox") }
 
 // Command is the hook command for a tool: the absolute binary path, quoted
 // when it contains spaces, followed by "hook <tool>".
@@ -107,6 +149,7 @@ const (
 	Unchanged Action = "unchanged"
 	Created   Action = "created"
 	Updated   Action = "updated"
+	Removed   Action = "removed" // our plugin file was deleted
 )
 
 // Result describes a change.
@@ -118,6 +161,9 @@ type Result struct {
 
 // Install adds command to every event of t, idempotently.
 func Install(t Target, command string, now time.Time) (Result, error) {
+	if t.style == stylePlugin {
+		return installPlugin(t, command)
+	}
 	path, orig, exists, err := read(t.File)
 	if err != nil {
 		return Result{File: t.File}, err
@@ -152,6 +198,9 @@ func Install(t Target, command string, now time.Time) (Result, error) {
 // Uninstall removes our entries from t and drops event arrays and the hooks
 // object when they become empty.
 func Uninstall(t Target, now time.Time) (Result, error) {
+	if t.style == stylePlugin {
+		return uninstallPlugin(t)
+	}
 	path, orig, exists, err := read(t.File)
 	if err != nil || !exists {
 		return Result{File: t.File, Action: Unchanged}, err
@@ -178,6 +227,12 @@ func Registered(t Target) ([]string, error) {
 	_, orig, exists, err := read(t.File)
 	if err != nil || !exists {
 		return nil, err
+	}
+	if t.style == stylePlugin {
+		if IsOurs(string(orig), t.Tool) {
+			return t.Events, nil
+		}
+		return nil, nil
 	}
 	body, _ := splitSpace(orig)
 	if len(body) == 0 || !gjson.ValidBytes(body) {
@@ -457,4 +512,59 @@ func removeEntriesFrom(t Target, body []byte, events []string) ([]byte, error) {
 		}
 	}
 	return body, nil
+}
+
+//go:embed opencode_plugin.js
+var openCodePlugin string
+
+// PluginSource is the OpenCode plugin for the hook command (binary path plus
+// "hook opencode"), writing snapshots to inbox.
+func PluginSource(command, inbox string) string {
+	bin := strings.TrimSuffix(command, " hook "+OpenCode)
+	bin = strings.Trim(bin, `"`)
+	jb, _ := json.Marshal(bin)
+	ji, _ := json.Marshal(inbox)
+	return strings.NewReplacer("@COMMAND@", command, "@BIN@", string(jb), "@INBOX@", string(ji)).Replace(openCodePlugin)
+}
+
+// installPlugin writes the OpenCode plugin. The file is ours: it is replaced
+// without a backup, but a file at that path that we did not write is left
+// alone.
+func installPlugin(t Target, command string) (Result, error) {
+	res := Result{File: t.File}
+	src := []byte(PluginSource(command, t.inbox))
+	path, orig, exists, err := read(t.File)
+	if err != nil {
+		return res, err
+	}
+	switch {
+	case exists && bytes.Equal(orig, src):
+		res.Action = Unchanged
+		return res, nil
+	case exists && !IsOurs(string(orig), t.Tool):
+		return res, fmt.Errorf("%s exists and was not written by flashcat-hook; move it and retry", t.File)
+	case exists:
+		res.Action = Updated
+	default:
+		res.Action = Created
+	}
+	if err := write(path, src, 0o644); err != nil {
+		return Result{File: t.File}, err
+	}
+	return res, nil
+}
+
+// uninstallPlugin deletes our plugin file and its directory when empty.
+func uninstallPlugin(t Target) (Result, error) {
+	res := Result{File: t.File, Action: Unchanged}
+	path, orig, exists, err := read(t.File)
+	if err != nil || !exists || !IsOurs(string(orig), t.Tool) {
+		return res, err
+	}
+	if err := os.Remove(path); err != nil {
+		return res, err
+	}
+	_ = os.Remove(filepath.Dir(path)) // only succeeds when empty
+	res.Action = Removed
+	return res, nil
 }

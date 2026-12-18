@@ -13,8 +13,10 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/claude"
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/codebuddy"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/config"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/model"
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/opencode"
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/otlp"
 )
 
@@ -22,6 +24,8 @@ import (
 // write the OTLP JSON that `hook` would send, without sending it.
 //
 //	flashcat-hook export claude --transcript <path> [--content none|no_tool_content|full] --out <file.json>
+//
+// For opencode, --transcript is a plugin snapshot (the payload of `hook opencode`).
 func cmdExport(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		fmt.Fprintln(stderr, "usage: flashcat-hook export <tool> --transcript <path> [--content ...] [--app ...] --out <file.json>")
@@ -52,18 +56,30 @@ func cmdExport(args []string, stdout, stderr io.Writer) int {
 	if sid == "" {
 		sid = strings.TrimSuffix(filepath.Base(*transcript), filepath.Ext(*transcript))
 	}
-	parser := newParser()
-	if tool == "claude" {
-		parser = claude.NewBackfill() // whole transcript, not just the latest turn
-	}
-	turns, err := collectAll(parser, model.HookEvent{
+	ev := model.HookEvent{
 		Tool:           toolOf(tool),
 		Name:           finalEventName(tool),
 		SessionID:      sid,
 		TranscriptPath: *transcript,
 		Final:          true,
 		Now:            time.Now(),
-	})
+	}
+	parser := newParser()
+	switch tool { // whole transcript, not just the latest turn
+	case "claude":
+		parser = claude.NewBackfill()
+	case "codebuddy":
+		parser = codebuddy.NewBackfill()
+	case "opencode":
+		parser = opencode.NewBackfill()
+		raw, err := os.ReadFile(*transcript)
+		if err != nil {
+			fmt.Fprintln(stderr, "export:", err)
+			return 1
+		}
+		ev.Raw, ev.TranscriptPath = raw, ""
+	}
+	turns, err := collectAll(parser, ev)
 	if err != nil {
 		fmt.Fprintln(stderr, "export:", err)
 		return 1
@@ -114,6 +130,8 @@ func finalEventName(tool string) string {
 		return "sessionEnd"
 	case "codex":
 		return "Stop"
+	case "opencode":
+		return "session.execution.succeeded"
 	}
 	return "SessionEnd"
 }

@@ -92,8 +92,11 @@ func cmdHook(args []string, stdin io.Reader, stdout io.Writer) (code int) {
 		code = 0
 	}()
 
-	raw, _ := io.ReadAll(io.LimitReader(stdin, maxPayload))
+	raw, rerr := readPayload(tool, args, stdin)
 	plErr := json.Unmarshal(raw, &pl)
+	if rerr != nil {
+		plErr = rerr
+	}
 	if tool == "cursor" {
 		// Reply first, before config or anything else (CONTRACT §3.3).
 		fmt.Fprint(stdout, cursorReply(pl.Event))
@@ -183,7 +186,7 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 	if ev.Cwd == "" && len(pl.WorkspaceRoots) > 0 {
 		ev.Cwd = pl.WorkspaceRoots[0]
 	}
-	ev.Final = (tool == "claude" && pl.Event == "SessionEnd") || (tool == "cursor" && pl.Event == "sessionEnd")
+	ev.Final = ((tool == "claude" || tool == "codebuddy") && pl.Event == "SessionEnd") || (tool == "cursor" && pl.Event == "sessionEnd")
 
 	key := ev.SessionID
 	if key == "" {
@@ -265,4 +268,55 @@ func expandHome(p string) string {
 		}
 	}
 	return p
+}
+
+// opencodeInboxDir is the directory name of the OpenCode plugin's snapshots
+// (install.OpenCodeInbox); --payload only reads and deletes files in one.
+const opencodeInboxDir = "opencode-inbox"
+
+// inboxMaxAge is how long a snapshot no hook run picked up is kept.
+const inboxMaxAge = 24 * time.Hour
+
+// readPayload reads the hook event from stdin, or for OpenCode from the
+// snapshot the plugin wrote (`hook opencode --payload <file>`): a file
+// survives the plugin's process exiting, which a pipe would not. The file is
+// deleted after reading, and old leftovers next to it are cleaned up.
+func readPayload(tool string, args []string, stdin io.Reader) ([]byte, error) {
+	file := ""
+	for i := 1; i+1 < len(args); i++ {
+		if args[i] == "--payload" {
+			file = args[i+1]
+		}
+	}
+	if tool != "opencode" || file == "" {
+		return io.ReadAll(io.LimitReader(stdin, maxPayload))
+	}
+	file = filepath.Clean(file)
+	if filepath.Base(filepath.Dir(file)) != opencodeInboxDir || filepath.Ext(file) != ".json" {
+		return nil, fmt.Errorf("--payload %s: not an OpenCode snapshot", file)
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxPayload))
+	f.Close()
+	_ = os.Remove(file)
+	cleanInbox(filepath.Dir(file), time.Now())
+	return raw, err
+}
+
+func cleanInbox(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > inboxMaxAge {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
