@@ -413,6 +413,32 @@ func TestLateReplySentOnExit(t *testing.T) {
 	}
 }
 
+func TestLocalCommandBetweenTurns(t *testing.T) {
+	// /cost between two turns appends three skipRun user messages with the
+	// first turn's request id. The second Stop sends only the second turn,
+	// and /exit then sends nothing.
+	const req1, req2 = "01a28da4c33372b6a6d658998b58d7f7", "01a28da5171e7ee6b38559dff21dfc41"
+	lines := recorded(t, "cost-between-turns")
+	dir := t.TempDir()
+	path := writeTranscript(t, dir, strings.Join(lines[:7], ""))
+	first := collect(t, New(), stop(path, req1), nil)
+	if len(first.Turns) != 1 || first.Turns[0].TurnKey != req1 || first.Turns[0].Output != "ONE" {
+		t.Fatalf("first Stop turns = %+v", first.Turns)
+	}
+	writeTranscript(t, dir, strings.Join(lines[:14], ""))
+	second := collect(t, New(), stop(path, req2), first.StateOnSuccess)
+	if len(second.Turns) != 1 {
+		t.Fatalf("second Stop sent %d turns, want only the second", len(second.Turns))
+	}
+	if tr := second.Turns[0]; tr.TurnKey != req2 || tr.Output != "TWO" || tr.End.Sub(tr.Start) != 844*time.Millisecond {
+		t.Errorf("turn %q output %q lasted %v, want 844ms", tr.TurnKey, tr.Output, tr.End.Sub(tr.Start))
+	}
+	writeTranscript(t, dir, strings.Join(lines, ""))
+	if exit := collect(t, New(), sessionEnd(path), second.StateOnSuccess); len(exit.Turns) != 0 {
+		t.Errorf("SessionEnd re-sent %d turns", len(exit.Turns))
+	}
+}
+
 func TestProvider(t *testing.T) {
 	for m, want := range map[string]string{
 		"claude-sonnet-5": "anthropic", "gpt-5.6-mini": "openai", "gemini-3.5-flash": "google", "deepseek-v4.1-flash": "deepseek",
