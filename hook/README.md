@@ -107,7 +107,7 @@ Each turn produces one trace. Under the root span `invoke_agent claude-code` are
 
 ## Environment variables
 
-`FLASHCAT_HOOK_ENDPOINT`, `FLASHCAT_HOOK_KEY`, `FLASHCAT_HOOK_APP`, `FLASHCAT_HOOK_CONTENT`, and `FLASHCAT_HOOK_USER` can supply `install` arguments and also override the configuration file at runtime, which is useful in CI. `FLASHCAT_HOOK_DISABLED=1` disables export. When the `TRACEPARENT` environment variable is valid, the root span of each turn is attached to the caller's trace.
+`FLASHCAT_HOOK_ENDPOINT`, `FLASHCAT_HOOK_KEY`, `FLASHCAT_HOOK_APP`, `FLASHCAT_HOOK_CONTENT`, and `FLASHCAT_HOOK_USER` can supply `install` arguments and also override the configuration file at runtime, which is useful in CI. `FLASHCAT_HOOK_DISABLED=1` disables export. When the `TRACEPARENT` environment variable is valid, the root span of each turn is attached to the caller's trace. CodeBuddy turns ignore it, because CodeBuddy sets it to its own request context for some hook events only.
 
 ## Local files
 

@@ -48,6 +48,10 @@ type providerData struct {
 	IsSummary             bool   `json:"isSummary"`
 	IsReferenceRead       bool   `json:"isReferenceRead"`
 	Agent                 string `json:"agent"`
+	// SkipRun marks items written without an agent run of their own: local
+	// command records (the one /exit appends), background task notices,
+	// injected reminders, and the interrupt / rejection items of a run.
+	SkipRun bool `json:"skipRun"`
 
 	MessageID      string          `json:"messageId"`
 	Model          string          `json:"model"`
@@ -137,14 +141,14 @@ func parseTime(raw json.RawMessage) time.Time {
 
 // isTurnStart mirrors InputItemUtils.isExternalUserPromptItem: a user message
 // that starts a new request. Internal continuations carry isMeta with
-// startsNewUserRequest false; compaction summaries and additional context are
-// never prompts.
+// startsNewUserRequest false; skipRun records, compaction summaries and
+// additional context are never prompts.
 func (it *item) isTurnStart() bool {
 	if it.Type != "message" || it.Role != "user" {
 		return false
 	}
 	pd := &it.ProviderData
-	if pd.IsAdditionalData || pd.IsCompactInternal || pd.IsCompacted || pd.IsSummary || pd.Agent == "compact" {
+	if pd.SkipRun || pd.IsAdditionalData || pd.IsCompactInternal || pd.IsCompacted || pd.IsSummary || pd.Agent == "compact" {
 		return false
 	}
 	if pd.StartsNewUserRequest != nil {
