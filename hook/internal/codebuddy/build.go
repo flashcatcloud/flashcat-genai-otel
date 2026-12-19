@@ -82,8 +82,13 @@ func (u *run) add(it *item) {
 }
 
 func (u *run) addUser(it *item) {
-	u.lastRelevant = it.end
-	u.touch(it.ts)
+	// A skipRun user message is no work of the turn: /exit appends one with
+	// the finished turn's request id. It neither stretches the turn to the
+	// exit time nor makes it count as grown and be sent again.
+	if !it.ProviderData.SkipRun {
+		u.lastRelevant = it.end
+		u.touch(it.ts)
+	}
 	text := contentText(it.Content)
 	if u.input == "" && it.isTurnStart() {
 		u.input = text

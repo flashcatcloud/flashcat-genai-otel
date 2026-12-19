@@ -11,9 +11,9 @@ import (
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/model"
 )
 
-// The fixtures follow the item shapes of @tencent-ai/codebuddy-code 2.191.3
-// (LocalJsonlSessionStore.transformItemForSaveAsync and the Agents SDK
-// AgentInputItem types). No recorded session was available.
+// The fixtures built here follow the item shapes of @tencent-ai/codebuddy-code
+// 2.191.3 (LocalJsonlSessionStore.transformItemForSaveAsync and the Agents SDK
+// AgentInputItem types). testdata/ holds recorded sessions (see its README).
 
 const t0 = int64(1765000000000) // epoch ms
 
@@ -333,6 +333,83 @@ func TestContinuationStaysInTurn(t *testing.T) {
 	res := collect(t, New(), stop(path, "req-1"), nil)
 	if len(res.Turns) != 1 || len(res.Turns[0].Steps) != 2 || res.Turns[0].Input != "go" || res.Turns[0].Output != "done" {
 		t.Fatalf("turns = %+v", res.Turns)
+	}
+}
+
+// recorded returns the lines of testdata/<name>.jsonl.
+func recorded(t *testing.T, name string) []string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", name+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.SplitAfter(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+func sessionEnd(path string) model.HookEvent {
+	ev := stop(path, "")
+	ev.Name, ev.Final = "SessionEnd", true
+	return ev
+}
+
+// stopThenExit runs a Stop on the first n lines of a recorded session, then a
+// SessionEnd on all of it, as the hooks saw the file.
+func stopThenExit(t *testing.T, name, req string, n int) (atStop, atExit model.CollectResult) {
+	t.Helper()
+	lines := recorded(t, name)
+	dir := t.TempDir()
+	path := writeTranscript(t, dir, strings.Join(lines[:n], ""))
+	atStop = collect(t, New(), stop(path, req), nil)
+	writeTranscript(t, dir, strings.Join(lines, ""))
+	atExit = collect(t, New(), sessionEnd(path), atStop.StateOnSuccess)
+	return atStop, atExit
+}
+
+func TestExitRecordNotResent(t *testing.T) {
+	// /exit appends a skipRun user message with the finished turn's request
+	// id. It is not a prompt and no part of the turn: the turn is neither
+	// sent again nor stretched to the exit time.
+	const req = "01a28c5a98047ba6bd0e7077c426f488"
+	atStop, atExit := stopThenExit(t, "exit-after-reply", req, 4)
+	if len(atStop.Turns) != 1 || atStop.Turns[0].Output != "SIX" {
+		t.Fatalf("Stop turns = %+v", atStop.Turns)
+	}
+	if len(atExit.Turns) != 0 {
+		t.Errorf("SessionEnd re-sent the turn: %d", len(atExit.Turns))
+	}
+
+	path := writeTranscript(t, t.TempDir(), strings.Join(recorded(t, "exit-after-reply"), ""))
+	all := collect(t, NewBackfill(), sessionEnd(path), nil)
+	if len(all.Turns) != 1 {
+		t.Fatalf("turns = %d, want 1", len(all.Turns))
+	}
+	if tr := all.Turns[0]; tr.TurnKey != req || tr.Input != "Reply only: SIX" || tr.End.Sub(tr.Start) != 418*time.Millisecond {
+		t.Errorf("turn %q input %q lasted %v, want 418ms", tr.TurnKey, tr.Input, tr.End.Sub(tr.Start))
+	}
+}
+
+func TestLateReplySentOnExit(t *testing.T) {
+	// The Stop came before the reply was written: SessionEnd still sends the
+	// grown turn, ending at the reply rather than at /exit.
+	const req = "01a28c5b4581728bab77465c025bdf37"
+	atStop, atExit := stopThenExit(t, "exit-late-reply", req, 5)
+	if len(atStop.Turns) != 1 {
+		t.Fatalf("Stop turns = %d, want 1", len(atStop.Turns))
+	}
+	if len(atExit.Turns) != 1 {
+		t.Fatalf("SessionEnd turns = %d, want the grown turn", len(atExit.Turns))
+	}
+	tr := atExit.Turns[0]
+	if tr.TurnKey != req || tr.Output != "CHECK" || tr.Status != model.StatusOK || tr.End.Sub(tr.Start) != 994*time.Millisecond {
+		t.Errorf("turn %q output %q status %q lasted %v, want 994ms", tr.TurnKey, tr.Output, tr.Status, tr.End.Sub(tr.Start))
+	}
+	if u := tr.Steps[0].LLM.Usage; u.InputTokens != 7311 || u.OutputTokens != 18 {
+		t.Errorf("usage = %+v", u)
+	}
+
+	// A Stop that saw the reply leaves nothing for SessionEnd.
+	if _, atExit = stopThenExit(t, "exit-late-reply", req, 8); len(atExit.Turns) != 0 {
+		t.Errorf("SessionEnd re-sent the turn: %d", len(atExit.Turns))
 	}
 }
 
