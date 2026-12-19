@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/install"
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/model"
+	"github.com/flashcatcloud/flashcat-genai-otel/hook/internal/otlp"
 )
 
 func installTool(t *testing.T, tool, url string) string {
@@ -228,6 +230,17 @@ func TestOpenCodePayloadTooLarge(t *testing.T) {
 	}
 }
 
+func TestTraceParentNotUsedForCodeBuddy(t *testing.T) {
+	const tp = "00-5267d7cf15a7a6f8e918a35d5e32f745-8e02b9023bbe5c83-01"
+	t.Setenv("TRACEPARENT", tp)
+	if got := traceParent("claude"); got != tp {
+		t.Errorf("claude: TRACEPARENT %q, want the caller's", got)
+	}
+	if got := traceParent("codebuddy"); got != "" {
+		t.Errorf("codebuddy: TRACEPARENT %q, want none", got)
+	}
+}
+
 func TestEndToEndCodeBuddy(t *testing.T) {
 	home := sandbox(t)
 	t.Setenv("CODEBUDDY_CONFIG_DIR", filepath.Join(home, ".codebuddy"))
@@ -264,14 +277,24 @@ func TestEndToEndCodeBuddy(t *testing.T) {
 		"hook_event_name": "Stop", "session_id": "cb1", "transcript_path": path, "cwd": "/repo",
 		"generation_id": "req-1", "version": "2.191.3", "client": "CLI",
 	})
+	// CodeBuddy gives Stop the context of its own request; SessionEnd gets
+	// none. The turn keeps its derived trace id and has no parent either way.
+	t.Setenv("TRACEPARENT", "00-5267d7cf15a7a6f8e918a35d5e32f745-8e02b9023bbe5c83-01")
 	if code, _, _ := exec(t, string(stop), "hook", "codebuddy"); code != 0 {
 		t.Fatal("hook exit code")
 	}
 	if c.requests() != 2 || c.names[1] != "invoke_agent codebuddy" {
 		t.Fatalf("turn not sent: %v", c.names)
 	}
+	want := otlp.TraceID(string(model.ToolCodeBuddy), "cb1", "req-1")
 	var llm bool
 	for _, sp := range c.lastSpans() {
+		if sp.TraceID() != want {
+			t.Errorf("%s: trace %s, want the derived %s", sp.Name(), sp.TraceID(), want)
+		}
+		if sp.Name() == "invoke_agent codebuddy" && !sp.ParentSpanID().IsEmpty() {
+			t.Errorf("root has parent %s", sp.ParentSpanID())
+		}
 		if spanAttr(sp, "gen_ai.operation.name") == "chat" {
 			llm = true
 			if spanAttr(sp, "gen_ai.provider.name") != "zhipu" || spanAttr(sp, "gen_ai.request.model") != "glm-5.3" {

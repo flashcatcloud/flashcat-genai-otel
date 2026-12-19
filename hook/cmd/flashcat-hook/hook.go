@@ -199,6 +199,18 @@ type outcome struct {
 	err      error // anything that went wrong, for the log
 }
 
+// traceParent is the caller's trace context for the roots of the turns sent.
+// CodeBuddy gives the Stop hook the context of its own request, whose spans
+// never reach Flashcat, and gives SessionEnd none: a turn re-sent on
+// SessionEnd would land in another trace, and every root would hang under a
+// parent that never arrives. CodeBuddy turns keep their derived trace ids.
+func traceParent(tool string) string {
+	if tool == "codebuddy" {
+		return ""
+	}
+	return os.Getenv("TRACEPARENT")
+}
+
 func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayload, raw []byte, cfg config.Config, o eventOpts) outcome {
 	now := o.now
 	if now.IsZero() {
@@ -265,7 +277,7 @@ func handleEvent(ctx context.Context, tool string, p model.Parser, pl hookPayloa
 		resolveTurns(res.Turns, id)
 		td := otlp.Build(res.Turns, resourceInfo(cfg.App), otlp.Options{
 			Content:     cfg.ContentLevel(),
-			TraceParent: os.Getenv("TRACEPARENT"),
+			TraceParent: traceParent(tool),
 		})
 		sendErr = newSender(cfg).Send(ctx, td)
 		label := pl.Event
