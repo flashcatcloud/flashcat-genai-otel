@@ -707,7 +707,7 @@ test('When @langchain/openai is imported under an ESM hook before init, LangChai
     const hookParent = pathToFileURL(join(appDir('lcoai'), 'node_modules', '@flashcat', 'genai-otel', 'dist', 'index.mjs')).href;
     const code = `
 import { register } from 'node:module';
-register('@opentelemetry/instrumentation/hook.mjs', ${JSON.stringify(hookParent)});
+register('@opentelemetry/instrumentation/hook.mjs', ${JSON.stringify(hookParent)}, { data: { exclude: [/\\/node_modules\\/langsmith\\//] } });
 const lcoai = await import('@langchain/openai');
 const otel = await import('@flashcat/genai-otel');
 otel.init({ serviceName: 'x', metrics: false });
@@ -797,6 +797,20 @@ test('instrumentations / disabledInstrumentations / OTEL_NODE_DISABLED_INSTRUMEN
   assert.equal(inst(result, 'bedrock').status, 'not_present');
   ({ result } = await runScript('main', `import * as otel from '@flashcat/genai-otel';\nconsole.log('RESULT:' + JSON.stringify(otel.init({ serviceName: 'x', exporter: 'none', metrics: false, instrumentations: ['openai'] })));`));
   assert.deepEqual(result.instrumentations.map((i) => i.lib), ['openai']);
+});
+
+test('Zero-code --import leaves langsmith unwrapped, so an ESM app with langsmith 0.16.2 starts', async () => {
+  const code = `
+import * as langsmith from 'langsmith';
+import { CallbackManager } from '@langchain/core/callbacks/manager';
+console.log('RESULT:' + JSON.stringify({ client: typeof langsmith.Client, manager: typeof CallbackManager }));
+`;
+  const { result, stderr } = await runScript('oi', code, {
+    nodeArgs: ['--import', '@flashcat/genai-otel/register'],
+    env: { OTEL_SERVICE_NAME: 'x', OTEL_TRACES_EXPORTER: 'none', OTEL_METRICS_EXPORTER: 'none' },
+  });
+  assert.deepEqual(result, { client: 'function', manager: 'function' });
+  assert.doesNotMatch(stderr, /ESM 补丁没有打上/);
 });
 
 test('LangChain in ESM uses the register manuallyInstrument fallback', () =>

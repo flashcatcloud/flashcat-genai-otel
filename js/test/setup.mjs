@@ -28,11 +28,12 @@ export const APPS = {
     '@ai-sdk/otel': '1.0.170',
     '@opentelemetry/sdk-node': '0.301.1',
   },
-  // OpenAI 7 and LangChain use OpenInference.
+  // OpenAI 7 and LangChain use OpenInference. langsmith is pinned to a version whose import cycles crash under an unrestricted ESM hook.
   oi: {
     'openai': '7.55.0',
     '@arizeai/openinference-instrumentation-openai': '4.4.5',
     '@langchain/core': '1.4.0',
+    'langsmith': '0.16.2',
     '@arizeai/openinference-instrumentation-langchain': '4.2.0',
   },
   // OpenAI 7 without OpenInference reports instrumentation_not_installed.
