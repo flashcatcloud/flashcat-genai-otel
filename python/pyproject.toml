@@ -15,4 +15,4 @@ dev-dependencies = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-testpaths = ["packages/flashcat-genai-otel/tests", "instrumentation"]
+testpaths = ["packages/flashcat-genai-otel/tests", "instrumentation", "tools/mock-traffic/tests"]

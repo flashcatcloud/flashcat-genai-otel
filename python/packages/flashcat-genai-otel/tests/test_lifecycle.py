@@ -285,8 +285,10 @@ def test_sdk_providers_have_no_automatic_exit_hooks(collector, run_script):
         import json
         from flashcat import genai
         genai.init(service_name="hooks", instrumentations=[])
+        genai.score("hooks", value=1, session_id="s-1")  # builds the private logs pipeline
         res = genai._state["providers"]
         print("RESULT:" + json.dumps(dict(traces=res.tracer_provider._atexit_handler,
-                                         metrics=res.meter_provider._atexit_handler)))
+                                         metrics=res.meter_provider._atexit_handler,
+                                         logs=genai._scores.provider()._at_exit_handler)))
     """, {"FLASHCAT_ENDPOINT": collector.url + "/v1/traces", "FLASHCAT_API_KEY": "test:secret"})
-    assert out == dict(traces=None, metrics=None)
+    assert out == dict(traces=None, metrics=None, logs=None)

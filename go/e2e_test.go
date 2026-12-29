@@ -15,6 +15,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+
+	"github.com/flashcatcloud/flashcat-genai-otel/go/internal/expctx"
 )
 
 // app mirrors APP in Python's tests/test_sdk.py. A session contains an agent with a tool and a simulated chat span.
@@ -146,6 +148,12 @@ func init() {
 		tp := otel.GetTracerProvider()
 		b, err := Init(context.Background(), WithServiceName("second"), WithCaptureContent("true"))
 		return map[string]any{"same": a == b, "err": errString(err), "tp_same": tp == otel.GetTracerProvider(), "service": b.Diagnostics().ServiceName}
+	}
+	scenarios["experiment_sdk_handle"] = func() any {
+		before := expctx.SDK()
+		sdk, _ := Init(context.Background(), WithServiceName("x"), WithExporter(ExporterNone))
+		after, _ := expctx.SDK().(*SDK)
+		return map[string]any{"before_nil": before == nil, "same": after == sdk && sdk != nil}
 	}
 	scenarios["disabled"] = func() any {
 		sdk, _ := Init(context.Background(), WithServiceName("x"))
@@ -431,6 +439,13 @@ func TestBadCaptureContentReturnsError(t *testing.T) {
 func TestIdempotentInit(t *testing.T) {
 	out := runScenario(t, "idempotent", nil)
 	if out["same"] != true || out["err"] != "" || out["tp_same"] != true || out["service"] != "first" {
+		t.Fatalf("out: %v", out)
+	}
+}
+
+func TestExperimentRunnerFindsTheSDKHandle(t *testing.T) {
+	out := runScenario(t, "experiment_sdk_handle", nil)
+	if out["before_nil"] != true || out["same"] != true {
 		t.Fatalf("out: %v", out)
 	}
 }

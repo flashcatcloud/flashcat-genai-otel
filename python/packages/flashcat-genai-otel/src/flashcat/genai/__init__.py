@@ -2,6 +2,7 @@
 
     from flashcat import genai
     diagnostics = genai.init(service_name="kefu-agent")
+    genai.score("user_feedback", value=False, trace_id=saved_trace_id)
 
 See spec/contract.md for the cross-language contract.
 """
@@ -20,11 +21,12 @@ from opentelemetry import metrics as _metrics
 from opentelemetry import trace as _trace
 from opentelemetry.util.genai.handler import TelemetryHandler
 
-from . import _config, _loader, _providers, _semantics
+from . import _config, _loader, _propagation, _providers, _scores, _semantics
 from ._config import ConfigError, UPSTREAM_CONTENT_ENUM
 from ._export import ExportStats
 from ._lifecycle import run_bounded
 from ._processors import NESTED_INFERENCE_PROBLEM, ContextEnricher, MaskingConfig
+from ._scores import score
 from ._semantics import agent, annotate, embedding, llm, retrieval, session, tool, trace, workflow
 from .version import __version__
 
@@ -42,6 +44,7 @@ __all__ = [
     "annotate",
     "session",
     "trace",
+    "score",
     "MaskingConfig",
     "ConfigError",
     "__version__",
@@ -71,11 +74,19 @@ def init(
     shutdown_timeout_s: float | None = None,
     debug: bool = False,
     prefer: Literal["foreign", "flashcat"] = "foreign",
+    service_version: str | None = None,
+    vcs_revision: str | None = None,
+    code_location: bool | None = None,
+    propagate_traceparent: bool | None = None,
 ) -> dict:
     """Initialize the SDK and return diagnostics (contract §2).
 
     Initialization failures fall back and are recorded in diagnostics. Only invalid argument types raise ValueError.
     Call this before importing model SDKs or frameworks.
+
+    service_version / vcs_revision: written as service.version and vcs.ref.head.revision when set.
+    code_location: write code.function.name, code.file.path and code.line.number on agent, tool and workflow spans (default on).
+    propagate_traceparent: add a W3C traceparent header to HTTP requests sent inside model spans (default on).
     """
     with _lock:
         if _state.get("initialized"):
@@ -85,6 +96,8 @@ def init(
         s = _config.resolve(
             service_name, environment, endpoint, api_key, exporter, capture_content, instrumentations,
             disabled_instrumentations, metrics, resource_attributes, export_timeout_s, shutdown_timeout_s, debug,
+            service_version=service_version, vcs_revision=vcs_revision, code_location=code_location,
+            propagate_traceparent=propagate_traceparent,
         )
         diag: dict = {
             "sdk": {"name": "flashcat-genai-otel", "version": __version__, "language": "python"},
@@ -92,10 +105,23 @@ def init(
             "service_name": s.service_name,
             "environment": s.environment,
             "endpoint": s.endpoint,
+            "service_version": s.service_version,
+            "vcs_revision": s.vcs_revision,
+            "code_location": s.code_location and not s.disabled,
+            "propagate_traceparent": {"enabled": False, "hooks": [], "pending": []},
             "problems": list(s.problems),
             "notes": [],
         }
         _state.update(initialized=True, diag=diag, settings=s)
+        try:
+            root = os.getcwd()
+        except Exception:  # noqa: BLE001  The working directory may have been removed: write absolute paths.
+            root = None
+        try:
+            # FLASHCAT_DISABLED: init does nothing else, so the decorators do not write code location either.
+            _semantics.configure_code_location(s.code_location and not s.disabled, root)
+        except Exception:  # noqa: BLE001
+            pass
 
         if s.disabled:
             diag["notes"].append("FLASHCAT_DISABLED / OTEL_SDK_DISABLED 已开启，未做任何事")
@@ -110,9 +136,10 @@ def init(
 
         stats = ExportStats()
         enricher = ContextEnricher()
-        _state.update(stats=stats, enricher=enricher)
+        masking = masking or MaskingConfig()
+        _state.update(stats=stats, enricher=enricher, masking=masking)  # score() applies the same masking rules.
         try:
-            res = _providers.setup_tracing(s, enricher, masking or MaskingConfig(), stats)
+            res = _providers.setup_tracing(s, enricher, masking, stats)
             _state["providers"] = res
             atexit.register(_atexit, s.shutdown_timeout_s)
             _providers.setup_metrics(s, res, stats)
@@ -134,6 +161,11 @@ def init(
                 instrumentation_scope_version=__version__,
             )
         )
+
+        try:
+            diag["propagate_traceparent"] = _propagation.install(s.propagate_traceparent)
+        except Exception as e:  # noqa: BLE001
+            diag["propagate_traceparent"] = {"enabled": False, "hooks": [], "pending": [], "failed": {"install": f"{type(e).__name__}: {e}"}}
 
         try:
             diag["instrumentations"] = _loader.load(
@@ -206,6 +238,8 @@ def _instrumentation_diagnostics(diag: dict) -> None:
 def diagnostics() -> dict:
     """Return the same diagnostics structure as init, with live export counts and stable field names for FlashAI and coding agents."""
     diag = dict(_state.get("diag") or {"enabled": False, "problems": ["init 尚未调用"]})
+    if diag.get("propagate_traceparent", {}).get("enabled"):
+        diag["propagate_traceparent"] = _propagation.snapshot()  # Hooks for client libraries imported after init.
     stats: ExportStats | None = _state.get("stats")
     if stats is not None:
         diag["export"] = stats.snapshot()
@@ -220,31 +254,37 @@ def diagnostics() -> dict:
     if res is not None and res.masking is not None:
         sem["masked_spans"] = res.masking.masked.value
         sem["truncated_spans"] = res.masking.truncated.value
+    if enricher is not None:
+        sem["annotate_dropped"] = _semantics.dropped_snapshot()
     if sem:
         diag["semantics"] = sem
+    scores = _scores.snapshot()  # Present only after score() was called (contract §10).
+    if scores is not None:
+        diag["scores"] = scores
     return diag
 
 
 def flush(timeout_s: float = 5) -> bool:
-    """Flush before a script or serverless function exits."""
+    """Flush before a script or serverless function exits. Traces, metrics and scores share the deadline."""
     deadline = time.monotonic() + max(0, timeout_s)
     res = _state.get("providers")
     if res is None or res.control is None or _state.get("shutdown_started"):
         return False
     token = res.control.begin(deadline)
     actions = []
-    for p in (_trace.get_tracer_provider(), _metrics.get_meter_provider()):
+    for p in (_trace.get_tracer_provider(), _metrics.get_meter_provider(), _scores.provider()):
         fn = getattr(p, "force_flush", None)
         if fn is not None:
             actions.append(lambda ms, fn=fn: fn(timeout_millis=ms))
     ok = run_bounded(actions, deadline, res.control, token)
     if not ok:
         _state["stats"].drop_pending()
+        _scores.drop_pending()
     return ok
 
 
 def shutdown(timeout_s: float | None = None) -> None:
-    """Shut down only SDK-created providers. Draining traces and collecting final metrics share a deadline."""
+    """Shut down only SDK-created providers. Draining traces and scores and collecting final metrics share a deadline."""
     started = time.monotonic()
     res = _state.get("providers")
     if res is None or res.control is None:
@@ -271,8 +311,12 @@ def shutdown(timeout_s: float | None = None) -> None:
             actions.append(lambda ms: res.meter_provider.shutdown(timeout_millis=ms))
         else:
             actions.append(lambda ms: res.meter_provider.force_flush(timeout_millis=ms))
+    logs = _scores.provider()  # The private logs pipeline of score() is always SDK-created.
+    if logs is not None:
+        actions.append(lambda ms: logs.shutdown())
     if not run_bounded(actions, deadline, res.control, token):
         _state["stats"].drop_pending()
+        _scores.drop_pending()
 
 
 def _atexit(timeout_s: float) -> None:

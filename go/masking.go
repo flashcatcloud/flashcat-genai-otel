@@ -22,7 +22,8 @@ type MaskingPattern struct {
 // MaskingConfig controls the three layers of masking and truncation (contract §6).
 // The zero value enables key masking and the four default content rules. L2 scans up to 262,144 characters per value,
 // as in Python, and L3 caps each value at 512 KiB in UTF-8 bytes.
-// L2 runs only when content capture is enabled.
+// L2 runs when content capture is enabled, and always on experiment spans, whose input and output are written
+// whatever the content switch says (contract §6, §11.1).
 type MaskingConfig struct {
 	// DisableKeyMasking turns off L1 key masking.
 	DisableKeyMasking bool
@@ -268,7 +269,8 @@ func (e *maskingExporter) maskOne(s sdktrace.ReadOnlySpan) (res sdktrace.ReadOnl
 			res = s
 		}
 	}()
-	attrs, changed, truncated := e.m.maskAttrs(s.Attributes(), e.content)
+	in := s.Attributes()
+	attrs, changed, truncated := e.m.maskAttrs(in, e.content || experimentSpan(in))
 	if !changed && !truncated {
 		return s
 	}
@@ -282,3 +284,14 @@ func (e *maskingExporter) maskOne(s sdktrace.ReadOnlySpan) (res sdktrace.ReadOnl
 }
 
 func (e *maskingExporter) Shutdown(ctx context.Context) error { return e.next.Shutdown(ctx) }
+
+// experimentSpan reports whether attrs belong to an experiment span (flashcat.span.kind=experiment). The experiment
+// runner always writes the sample input and the task output there, so L2 masks them even with content capture off.
+func experimentSpan(attrs []attribute.KeyValue) bool {
+	for _, kv := range attrs {
+		if kv.Key == "flashcat.span.kind" && kv.Value.Type() == attribute.STRING && kv.Value.AsString() == "experiment" {
+			return true
+		}
+	}
+	return false
+}

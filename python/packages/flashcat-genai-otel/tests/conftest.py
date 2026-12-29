@@ -1,4 +1,4 @@
-"""Provide a mock OTLP receiver that records requests and a mock OpenAI service. Run each scenario in its own subprocess to isolate global providers."""
+"""Provide a mock OTLP receiver that records requests, a blackhole endpoint and a mock OpenAI service. Run each scenario in its own subprocess to isolate global providers."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import base64
 import gzip
 import json
 import os
+import socket
 import subprocess
 import sys
 import textwrap
@@ -13,6 +14,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 
@@ -29,7 +31,33 @@ class Collector:
     def __init__(self) -> None:
         self.requests: list[dict] = []
         self.status = 200
+        self.body = b""  # response body, e.g. a serialized ExportLogsServiceResponse with partial_success
         self.lock = threading.Lock()
+
+    def logs(self) -> list[dict]:
+        """Log records from successful /v1/logs requests, with the resource, scope and every OTLP field the SDK sets."""
+        out = []
+        for r in self.requests:
+            if r["path"] != "/v1/logs" or r["status"] != 200:
+                continue
+            req = ExportLogsServiceRequest()
+            req.ParseFromString(r["body"])
+            for rl in req.resource_logs:
+                res = {kv.key: _any(kv.value) for kv in rl.resource.attributes}
+                for sl in rl.scope_logs:
+                    for lr in sl.log_records:
+                        out.append({
+                            "resource": res, "scope": sl.scope.name, "scope_version": sl.scope.version,
+                            "event_name": lr.event_name, "time_unix_nano": lr.time_unix_nano,
+                            "observed_time_unix_nano": lr.observed_time_unix_nano,
+                            "severity_number": lr.severity_number, "severity_text": lr.severity_text,
+                            "body": lr.body.WhichOneof("value"),
+                            "trace_id": lr.trace_id.hex(), "span_id": lr.span_id.hex(), "flags": lr.flags,
+                            "attrs": {kv.key: _any(kv.value) for kv in lr.attributes},
+                            "kinds": {kv.key: kv.value.WhichOneof("value") for kv in lr.attributes},
+                            "headers": {k.lower(): v for k, v in r["headers"].items()},
+                        })
+        return out
 
     def spans(self) -> list[dict]:
         out = []
@@ -46,7 +74,8 @@ class Collector:
                             "name": sp.name, "scope": ss.scope.name, "resource": res,
                             "span_id": sp.span_id.hex(), "parent": sp.parent_span_id.hex(),
                             "attrs": {kv.key: _any(kv.value) for kv in sp.attributes},
-                            "status": sp.status.code, "kind": sp.kind,
+                            "status": sp.status.code, "kind": sp.kind, "trace_id": sp.trace_id.hex(),
+                            "events": [{"name": e.name, "attrs": {kv.key: _any(kv.value) for kv in e.attributes}} for e in sp.events],
                         })
         return out
 
@@ -71,14 +100,47 @@ def collector():
                 body = gzip.decompress(body)
             with c.lock:
                 c.requests.append({"path": self.path, "headers": dict(self.headers), "body": body, "status": c.status})
-            self.send_response(c.status)
+                status, reply = c.status, c.body
+            self.send_response(status)
             self.send_header("Content-Type", "application/x-protobuf")
+            if reply:
+                self.send_header("Content-Length", str(len(reply)))
             self.end_headers()
+            if reply:
+                self.wfile.write(reply)
 
     srv = _serve(H)
     c.url = f"http://127.0.0.1:{srv.server_address[1]}"
     yield c
     srv.shutdown()
+
+
+@pytest.fixture
+def blackhole():
+    """An endpoint that accepts connections and never answers, to check that exits keep their deadline."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    held: list[socket.socket] = []
+    stop = threading.Event()
+
+    def accept():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                continue
+            held.append(conn)
+
+    t = threading.Thread(target=accept, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.getsockname()[1]}", held
+    stop.set()
+    t.join(1)
+    for conn in held:
+        conn.close()
+    srv.close()
 
 
 @pytest.fixture

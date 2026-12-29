@@ -16,11 +16,18 @@ Precedence follows this order. **Explicit arguments > `FLASHCAT_*` > standard `O
 | Environment | `FLASHCAT_ENVIRONMENT` | `deployment.environment.name` / `deployment.environment` | `prod` | — |
 | Ingest endpoint | `FLASHCAT_ENDPOINT` | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/traces` | None | Must be a full `http(s)` URL with a path. The SDK does not add a port automatically |
 | Metrics endpoint | `FLASHCAT_METRICS_ENDPOINT` | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Replace `/v1/traces` with `/v1/metrics` | — |
+| Logs endpoint (scores, §10) | `FLASHCAT_LOGS_ENDPOINT` | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | Replace `/v1/traces` with `/v1/logs` | — |
 | Credentials | `FLASHCAT_API_KEY` (`keyID:secret`) | `Authorization` in `OTEL_EXPORTER_OTLP_(TRACES_)HEADERS` | None | A missing `:` is reported as a problem. The SDK handles Basic encoding |
 | Content | `FLASHCAT_CAPTURE_CONTENT` | `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | Capture off | TypeScript, Go, and Java support only `false` / `span` (and the synonyms `off`, `no_content`, and `span_only`). Values such as `event` are reported as a problem and disable capture. Invalid environment variable values always log a problem and disable capture. The environment value `true` is treated as `span`. Only invalid explicit arguments raise an exception |
 | Disable switch | `FLASHCAT_DISABLED` | `OTEL_SDK_DISABLED` | Off | When set, init only returns diagnostics |
 | Flashcat host list | `FLASHCAT_KNOWN_HOSTS` | — | Ingest endpoint host | Determines whether the process is already sending data to Flashcat |
 | Shutdown timeout | `FLASHCAT_SHUTDOWN_TIMEOUT` (seconds, fractional values accepted) | — | `5` | A nonnumeric value or a value ≤ 0 is reported as a problem and falls back to the default. See §9 |
+| Service version | `FLASHCAT_SERVICE_VERSION` | `service.version` in `OTEL_RESOURCE_ATTRIBUTES` | None | Blank means unset. Written only when set (§2) |
+| VCS revision | `FLASHCAT_VCS_REVISION` | `vcs.ref.head.revision` in `OTEL_RESOURCE_ATTRIBUTES` | None | Blank means unset. Written only when set (§2) |
+| Code location | `FLASHCAT_CODE_LOCATION` | — | On | `true / false` (also `1 / 0`, `yes / no`, `on / off`). Other values are reported as a problem and fall back to the default. See §4 |
+| traceparent on model requests | `FLASHCAT_PROPAGATE_TRACEPARENT` | — | On | Same values as the code location switch. See §4.4 |
+
+The last four settings (service version, VCS revision, code location, traceparent on model requests) are implemented in Python first (`init(service_version=, vcs_revision=, code_location=, propagate_traceparent=)`, since 0.3.0). The other languages will follow. In Python, `service.version` / `vcs.ref.head.revision` passed in `resource_attributes` count as explicit arguments.
 
 ## 2. Initialization
 
@@ -35,7 +42,7 @@ Precedence follows this order. **Explicit arguments > `FLASHCAT_*` > standard `O
 | B. A provider exists and sends no data to Flashcat | Append the processor in languages that support it (Python and Go). In TypeScript and Java, fall back to `none` and include instructions in `problems` for adding the Flashcat processor to your SDK configuration |
 | C. A provider exists and already sends data to Flashcat | `reuse` installs only instrumentation and session processing, with no additional exporter |
 
-5. **Resource attributes** for scenario A are `service.name`, `deployment.environment.name`, `telemetry.distro.name=flashcat-genai-otel`, and `telemetry.distro.version=<SDK version>`. The OTel SDK's own `telemetry.sdk.language` identifies the language.
+5. **Resource attributes** for scenario A are `service.name`, `deployment.environment.name`, `telemetry.distro.name=flashcat-genai-otel`, and `telemetry.distro.version=<SDK version>`. The OTel SDK's own `telemetry.sdk.language` identifies the language. When configured, scenario A also writes `service.version` and `vcs.ref.head.revision` (§1). Scenarios B and C cannot change the existing provider's resource, so the session processor writes these two keys as span attributes on every span at start instead (unless the span already has them). Python first, other languages follow.
 
 ## 3. Export
 
@@ -56,12 +63,14 @@ Spans created by the SDK use the scope name `flashcat.genai` and the SDK version
 | trace | `{name}` | INTERNAL | Caller-supplied attributes outside the GenAI semantic conventions |
 
 - These attributes are set **when the span starts**. The initial backend tail-sampling filter and session processing both rely on this.
-- **Content is written only when capture is enabled.** Tool writes `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result`. Agent, workflow, and llm write `gen_ai.input.messages` / `gen_ai.output.messages` in the format `[{"role":"user","parts":[{"type":"text","content":"…"}]}]` (the output role is `assistant`). Retrieval writes `gen_ai.retrieval.query.text` / `gen_ai.retrieval.documents` (a JSON array). Embedding omits content, in line with upstream instrumentation, because the GenAI conventions define no embedding input content attribute. Where annotate has supplied no value, the SDK serializes the arguments together as input and uses the return value as output (a list returned by retrieval becomes the documents array). Serialization is limited to 32 KiB. Longer values are truncated and suffixed with `…[truncated]`. The SDK skips traversing object internals and falls back to the language's built-in string representation when serialization fails.
-- **On error,** set the span status to ERROR, write `error.type` (the exception class name), record an exception event, and **rethrow the original exception unchanged**.
+- **Content is written only when capture is enabled.** Tool writes `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result`. Agent, workflow, and llm write `gen_ai.input.messages` / `gen_ai.output.messages` in the format `[{"role":"user","parts":[{"type":"text","content":"…"}]}]` (the output role is `assistant`). Retrieval writes `gen_ai.retrieval.query.text` / `gen_ai.retrieval.documents` (a JSON array). Embedding omits content, in line with upstream instrumentation, because the GenAI conventions define no embedding input content attribute. Where annotate has supplied no value, the SDK serializes the arguments together as input and uses the return value as output (a list returned by retrieval becomes the documents array). Serialization is limited to 32,768 characters (Unicode code points). Longer values are truncated and suffixed with `…[truncated]`. The SDK skips traversing object internals and falls back to the language's built-in string representation when serialization fails.
+- **On error,** set the span status to ERROR, write `error.type` (the exception class name), record an exception event, and **rethrow the original exception unchanged**. Python records the event with `span.record_exception` as of 0.3.0 (earlier versions only set the status and `error.type`).
+- **Code location.** When the code location switch is on (the default, §1), agent, tool, and workflow spans carry `code.function.name` (`<module>.<qualified name>`), `code.file.path`, and `code.line.number` (the first line of the function's code object, which is its first decorator line when it has decorators). They are computed once when the function is decorated and written when the span starts. The path is relative to the working directory recorded at init when the file is under it, and absolute otherwise (also when that directory is a filesystem root or cannot be read; without init, the current working directory is used). A field that cannot be determined (for example, no source file for code run with `python -c`) is omitted without an error. llm, embedding, retrieval, and trace spans carry no code location. Python first, other languages follow.
+- **Length before truncation.** When the serialization limit (32,768 characters, counted in Unicode code points) truncates an input or output, the span also gets `flashcat.content.input_chars` or `flashcat.content.output_chars` (the length before truncation, in code points, the same unit as the limit) and `flashcat.content_truncated=true`. Nothing is added when nothing is truncated, and the limit and the `…[truncated]` marker are unchanged. These attributes follow the content written last: when annotate replaces a truncated value with a shorter one, they are removed. For a structured `[{role, content}]` list, the length is the sum over all messages. The retrieval documents array is truncated by dropping documents, not by this rule, and gets no length attribute. The attributes do not depend on the Flashcat export pipeline (they are present in scenario C too). The MCP instrumentation (§4.3) applies the same rule to tool arguments and results. Python first, other languages follow.
 - **`error.type` for model calls.** Flashcat's own model instrumentation (such as the Go middleware and Java Responses instrumentation) writes the HTTP status code as a string (such as `429`) if the error carries one. Otherwise, it writes the exception class name. The SDK leaves values from upstream instrumentation intact. The backend exporter normalizes errors across languages (HTTP status errors normalize to the status code, see the exporter's `genai` mapping).
 - **SDK failures leave application code unaffected.** If creating or ending the span fails, run the original function directly.
 - **Support synchronous, asynchronous, and streaming calls (generators / iterators).** Streaming spans must end on exhaustion, early close, or an exception.
-- **Retrieval documents array.** For a list or array, keep dictionary elements (maps or object literals) as-is and write other elements as `{"content": "<serialized value>"}`. Treat a non-list value as a single document. If the serialized array exceeds 32 KiB, discard documents from the end until it fits, then append `{"content":"…[truncated]"}` so the result remains valid JSON.
+- **Retrieval documents array.** For a list or array, keep dictionary elements (maps or object literals) as-is and write other elements as `{"content": "<serialized value>"}`. Treat a non-list value as a single document. If the serialized array exceeds 32,768 characters, discard documents from the end until it fits, then append `{"content":"…[truncated]"}` so the result remains valid JSON.
 
 ### 4.1 Manual model calls vs. instrumented calls
 
@@ -72,7 +81,7 @@ Use llm / embedding for **uninstrumented** model clients (custom gateways, priva
 
 ### 4.2 annotate
 
-`annotate(input, output, model, usage, finish_reasons, tags)` adds data to the **innermost semantic API span** in the current context (agent / tool / workflow / llm / embedding / retrieval, excluding trace). With no semantic API span in the context, the call is a no-op and reports no error. It leaves spans from upstream instrumentation alone.
+`annotate(input, output, model, usage, finish_reasons, tags, tools, request)` adds data to the **innermost semantic API span** in the current context (agent / tool / workflow / llm / embedding / retrieval, excluding trace). With no semantic API span in the context, the call is a no-op and reports no error. It leaves spans from upstream instrumentation alone.
 
 | Field | agent / workflow | tool | llm | embedding | retrieval |
 |---|---|---|---|---|---|
@@ -82,10 +91,14 @@ Use llm / embedding for **uninstrumented** model clients (custom gateways, priva
 | usage | Ignored | Ignored | `gen_ai.usage.input_tokens`, `output_tokens`, `cache_read.input_tokens`, `cache_write.input_tokens` | `gen_ai.usage.input_tokens` | Ignored |
 | finish_reasons | Ignored | Ignored | `gen_ai.response.finish_reasons` (array of strings) | Ignored | Ignored |
 | tags | `flashcat.tag.<k>` (all types) | Same | Same | Same | Same |
+| tools | Ignored | Ignored | `gen_ai.tool.definitions` | Ignored | Ignored |
+| request | Ignored | Ignored | `gen_ai.request.<name>` | Ignored | Ignored |
 
 - Input and output follow the content capture switch. When the span ends, arguments and return values never overwrite input or output written by annotate.
 - A string produces one text message (the input role is `user` and the output role is `assistant`). A `[{role, content}]` list produces one message per item, serializing any non-string `content`. Other values are serialized and treated as strings. Tool input and output and retrieval input are serialized before being written. Retrieval output follows the documents array rules above.
 - Usage accepts only non-negative integers. Other values are ignored. `cache_write` corresponds to Anthropic cache creation.
+- `tools` are the tool definitions sent to the model and follow the content capture switch. They are written in the same structure as the upstream OpenAI instrumentation (`[{"name", "description", "parameters", "type": "function"}]`). Accepted inputs: the OpenAI style `{"type": "function", "function": {name, description, parameters}}`, a flat `{name, description, parameters}` (or `input_schema` instead of `parameters`), `{name, type}` for non-function tools, and the language's util-genai tool definition objects. Other items are skipped. When the definitions cannot be serialized to JSON (for example a parameters schema given as a class or containing a set), they are dropped as a whole and counted in diagnostics (`semantics.annotate_dropped.tool_definitions`), so the span keeps its usage, messages, and request parameters. Python first, other languages follow.
+- `request` holds request parameters and is written regardless of the content capture switch. `temperature`, `top_p`, `top_k`, `max_tokens`, `stop_sequences` (a string or a list of strings), `seed`, `frequency_penalty`, and `presence_penalty` go into the corresponding `gen_ai.request.*` attributes. Any other name is written as `gen_ai.request.<name>`, except `model`, which comes from the llm call itself. Values must be numbers, strings, booleans, or lists of strings; anything else, non-finite numbers, integers outside the 64-bit range, lists longer than 64 items, and non-numeric values for the numeric fields above are ignored. At most 32 `gen_ai.request.<name>` keys beyond the known fields are written per span, so the span's attribute limit cannot push out attributes such as `gen_ai.operation.name`. Ignored entries are counted in diagnostics (`semantics.annotate_dropped.request`). Python first, other languages follow.
 - Repeated calls overwrite only the supplied fields.
 
 ### 4.3 MCP tool calls
@@ -104,6 +117,18 @@ The SDK's MCP instrumentation covers only tool calls (`tools/call`) and follows 
 
 Coverage is Python client and server (Flashcat instrumentation for mcp 1.x, built-in instrumentation in 2.x), TypeScript client (`Client.callTool` from `@modelcontextprotocol/sdk`), and Go server (middleware for `github.com/modelcontextprotocol/go-sdk`).
 
+### 4.4 traceparent on model requests
+
+When the switch is on (the default, §1), HTTP requests sent while an instrumented model span is active carry that span's W3C `traceparent`, so an LLM gateway that reports its own spans can join the caller's trace. Python first (since 0.3.0), other languages follow.
+
+- "An instrumented model span is active" means the current span is recording and its `gen_ai.operation.name` is `chat`, `text_completion`, `generate_content`, or `embeddings`. Requests made anywhere else, such as inside a tool span, are left unchanged.
+- Only the Trace Context propagator is used (`traceparent`, plus `tracestate` when the span has one). Baggage is never added, so session data in baggage does not travel to model providers.
+- A request that already has a `traceparent` header is left unchanged.
+- Python patches `httpx.Client.send`, `httpx.AsyncClient.send`, `httpx2.Client.send`, `httpx2.AsyncClient.send` (the OpenAI Python SDK 3.x sends its requests with httpx2), `requests.Session.send`, and `aiohttp.ClientSession._request`. The patches are registered as post-import hooks: a client library that is not installed is never imported, and one imported after init is still patched. The SDK's own export requests never carry the header.
+- A hook that fails to install is recorded in diagnostics (§8) and does not affect the application. An error inside a hook while handling a request leaves that request unchanged and is counted in diagnostics.
+- Libraries with their own OpenTelemetry instrumentation may inject `traceparent` themselves. The SDK then leaves the header alone, and this switch does not control it. Example: anthropic 1.17 and later injects the header for its own span through the global propagator (which by default also sends baggage). `ANTHROPIC_OPEN_TELEMETRY_PROPAGATION=false` stops that injection and `ANTHROPIC_OPEN_TELEMETRY=false` turns anthropic's own spans off; after either one, the SDK's hook adds the header (parented on anthropic's own span in the first case, on the upstream instrumentation's span in the second) and this switch controls it. A request carries no `traceparent` only when one of the two anthropic switches and this switch are all off.
+- Inbound requests are out of scope: the SDK does not extract `traceparent` or baggage from incoming requests.
+
 ## 5. Sessions
 
 `session(conversation_id, user_id, tags, propagate=false)` stores values under private keys in the OTel Context. **At span start**, the session processor writes them to **every new span** within the session scope.
@@ -111,6 +136,7 @@ Coverage is Python client and server (Flashcat instrumentation for mcp 1.x, buil
 - The attributes are `gen_ai.conversation.id` (preserve an existing value on the span), `user.id`, and `flashcat.tag.<k>`.
 - Child spans also inherit these three kinds of attributes when the parent span is in the same process and carries them. This works in environments such as Java Agent, where the application and processor use different class loaders and private Context keys cannot pass between them.
 - **Baggage is off by default** because it travels downstream in HTTP headers, including to model providers. Set `propagate=true` to write baggage with the keys `gen_ai.conversation.id` and `user.id`.
+- The experiment marks `flashcat.experiment.id` and `flashcat.dataset.item_id` (§11) are handled in the same place, with the same inheritance from an in-process parent.
 - `orphan_inference_spans` counts spans with no parent and with `gen_ai.operation.name` set to `chat / text_completion / generate_content / embeddings` at span start.
 
 ### 5.1 AI root marker
@@ -132,7 +158,7 @@ Masking and truncation apply only in Flashcat's own export pipeline, after spans
 | Layer | Rule |
 |---|---|
 | L1 Key name | Replace string values with `[REDACTED]` when the final segment of the attribute key (split on `.`, `_`, or `-`) matches `authorization / api_key / apikey / password / passwd / secret / client_secret / token / access_token / refresh_token / auth_token / cookie / set_cookie / private_key` (an `_` in a pattern can be replaced with `-` or omitted). Keys such as `gen_ai.usage.input_tokens` must remain unaffected |
-| L2 Content | When content capture is enabled, apply the following replacements in order to the first 256 KiB of `gen_ai.input.messages / gen_ai.output.messages / gen_ai.system_instructions / gen_ai.tool.call.arguments / gen_ai.tool.call.result / gen_ai.retrieval.query.text / gen_ai.retrieval.documents`. Email addresses → `[REDACTED:email]`, national ID numbers → `[REDACTED:id_card]`, bank card numbers → `[REDACTED:bank_card]`, mobile phone numbers → `[REDACTED:phone]`. The regular expressions and their order match `DEFAULT_PATTERNS` in Python's `_processors.py` exactly |
+| L2 Content | When content capture is enabled, and always on experiment spans (`flashcat.span.kind=experiment`, §11), apply the following replacements in order to the first 256 KiB of `gen_ai.input.messages / gen_ai.output.messages / gen_ai.system_instructions / gen_ai.tool.call.arguments / gen_ai.tool.call.result / gen_ai.retrieval.query.text / gen_ai.retrieval.documents`. Email addresses → `[REDACTED:email]`, national ID numbers → `[REDACTED:id_card]`, bank card numbers → `[REDACTED:bank_card]`, mobile phone numbers → `[REDACTED:phone]`. The regular expressions and their order match `DEFAULT_PATTERNS` in Python's `_processors.py` exactly |
 | L3 Truncation | If a single string attribute exceeds 512 KiB in UTF-8 bytes, truncate it at a valid character boundary and set `flashcat.content_truncated=true` |
 
 Additional custom rules can specify a name, regular expression, and replacement text. Diagnostics include the `masked_spans` and `truncated_spans` counters.
@@ -160,6 +186,10 @@ The return value of `init()` has the same structure as `diagnostics()`, with the
   "service_name": "kefu-agent",
   "environment": "prod",
   "endpoint": "https://ingest.example.com/v1/traces",
+  "service_version": "1.4.2",
+  "vcs_revision": "9f1c2ab",
+  "code_location": true,
+  "propagate_traceparent": {"enabled": true, "hooks": ["httpx.Client.send", "requests.Session.send"], "pending": ["aiohttp"]},
   "problems": [],
   "notes": [],
   "provider": {"situation": "A", "exporter_mode": "add", "metrics": "add"},
@@ -169,11 +199,16 @@ The return value of `init()` has the same structure as `diagnostics()`, with the
     {"lib": "anthropic", "source": "native", "status": "installed", "lib_version": "1.8.0"}
   ],
   "export": {"ok": 120, "network": 0, "dropped_queue_full": 0, "dropped_timeout": 0, "last_error": null},
-  "semantics": {"orphan_inference_spans": 0, "nested_inference_spans": 0, "masked_spans": 0, "truncated_spans": 0}
+  "semantics": {"orphan_inference_spans": 0, "nested_inference_spans": 0, "masked_spans": 0, "truncated_spans": 0},
+  "scores": {"sent": 3, "dropped_no_subject": 0, "dropped_invalid": 0, "dropped_unavailable": 0, "source_replaced": 0,
+             "metadata_dropped": 0, "pipeline": "active",
+             "export": {"ok": 3, "network": 0, "dropped_queue_full": 0, "rejected_log_records": 0, "last_error": null}}
 }
 ```
 
 - `sdk.language` is one of `python / nodejs / go / java`.
+- `service_version`, `vcs_revision`, `code_location`, and `propagate_traceparent` report the effective values of the §1 settings (Python first, other languages follow). `propagate_traceparent.hooks` lists the patched client methods, `pending` lists installed client libraries that have not been imported yet (they are patched on import), an optional `failed` maps a hook to its install error, and an optional `errors` (`count`, `last` exception type) counts errors raised inside hooks while handling requests. `semantics.annotate_dropped` counts what annotate dropped (`tool_definitions`: calls whose definitions could not be serialized; `request`: ignored request entries).
+- `scores` appears only after the first `score()` call (§10). `export` there counts log records, separately from the span counts in the top-level `export`.
 - `instrumentations[].source` is one of `upstream / native / openinference / flashcat`. When different sources instrument different APIs in the same library, report separate entries and distinguish them with the optional `api` field (in Java, the Java Agent instruments openai-java's `chat_completions` and `embeddings`, while the Flashcat extension instruments `responses`). The `status` values are `installed / not_present / disabled / skipped_conflict / skipped_version / instrumentation_not_installed / already_instrumented / failed`, plus `loaded_before_init` (the target library in Node.js loaded before initialization, so it could not be patched) and `not_patched` (runtime confirms the library is in use but the patch did not take effect, for example when Next.js, webpack, or esbuild bundled it in Node.js. The status changes from `installed` to `not_patched` at runtime).
 - In the following cases, the application can run normally and diagnostics can look normal while model data is missing. Add a `problems` entry and log one WARN line per cause.
   - The target library is installed but its instrumentation package is missing (`instrumentation_not_installed`), such as a Node.js project using openai 7.x without the OpenInference package.
@@ -186,7 +221,7 @@ The return value of `init()` has the same structure as `diagnostics()`, with the
 
 ## 9. Lifecycle
 
-The SDK provides `flush(timeout)` and `shutdown(timeout)`. When the process exits, the SDK automatically flushes and shuts down within `shutdown_timeout` (5 seconds by default, configurable with `FLASHCAT_SHUTDOWN_TIMEOUT`). `shutdown` closes only providers created by the SDK.
+The SDK provides `flush(timeout)` and `shutdown(timeout)`. When the process exits, the SDK automatically flushes and shuts down within `shutdown_timeout` (5 seconds by default, configurable with `FLASHCAT_SHUTDOWN_TIMEOUT`). `shutdown` closes only providers created by the SDK. The private logs pipeline of `score()` (§10) is SDK-created and follows the same rules as traces: it is flushed and shut down by the same calls and deadline, and log records dropped at the deadline count toward `scores.export.dropped_timeout`.
 
 `shutdown_timeout` is a **total deadline** shared by all steps.
 
@@ -197,4 +232,174 @@ The SDK provides `flush(timeout)` and `shutdown(timeout)`. When the process exit
 
 The benchmark program must exit no more than `shutdown_timeout + 1` seconds after the application finishes when the ingest endpoint refuses connections or blackholes requests (accepts connections without responding). All data must reach a healthy endpoint. All data must also arrive when the first request fails (with a 503 or a dropped connection) and the endpoint then recovers.
 
+## 10. Scores
 
+`score()` records an evaluation result (user feedback, a business outcome, the verdict of the customer's own evaluation tool) for a run, a span or a session. Python first (since 0.4.0); the other languages will follow. Scores can also be written without the SDK through the ingest endpoint's `POST /v1/scores`.
+
+```python
+genai.score("ticket_resolved", value=True, source="outcome")              # inside a request: the current run
+genai.score("user_feedback", value=False, comment="Off topic", trace_id=saved_trace_id)  # later, from a saved trace ID
+genai.score("tool_output_ok", label="irrelevant", trace_id=t, span_id=s)  # one span
+genai.score("csat", value=4, session_id="order-3f9a1c2b7d")               # one session
+```
+
+`score(name, *, value=None, label=None, assessment=None, comment=None, source="feedback", author=None, trace_id=None, span_id=None, session_id=None, score_id=None, timestamp=None, metadata=None) -> bool`
+
+**Subject**, in this order:
+
+1. `span_id` (together with `trace_id`): the span. A `span_id` without a `trace_id` is invalid.
+2. `trace_id`: the run (the whole trace).
+3. A valid active span in the current context: the run of that span (its trace), **not** the span itself, so a call inside a tool function scores the whole task. Pass `span_id` to score a span.
+4. `session_id`: the session.
+5. None of these: return `False`, increment `scores.dropped_no_subject` and log one WARN line (once per process).
+
+`trace_id` and `span_id` are 32 and 16 hex characters (either case, not all zeros); other values are invalid. `None` and `""` count as not given.
+
+**Arguments.** `value` accepts `bool`, `int` and `float`; `bool` is checked first and stays a boolean, numbers are sent as doubles, and non-finite numbers are invalid. `label` and `comment` (the explanation) are strings. At least one of `value`, `label` and `comment` is required. `assessment` is `pass` or `fail`. `source` is `feedback`, `outcome` or `external`; any other value is sent as `feedback` and counted in `scores.source_replaced`. `timestamp` is a `datetime` (a naive one is local time) or Unix seconds; without it the current time is used. `metadata` is a dict that can be serialized to JSON; otherwise only the metadata is dropped and counted in `scores.metadata_dropped`. Any other invalid argument returns `False` and counts in `scores.dropped_invalid`.
+
+**Return value.** `True` means the event is queued for export, not that the ingest endpoint accepted it. Records the endpoint rejects through OTLP `partial_success` are counted in `scores.export.rejected_log_records`. The application never gets an exception from `score()` (§2); when the SDK fails, `score()` returns `False`.
+
+**Event.** One OTLP log record per call:
+
+| Field | Value |
+|---|---|
+| `event_name`, and the attribute `event.name` | `gen_ai.evaluation.result` |
+| `severity_number` | `INFO`; no body |
+| `time_unix_nano` | `timestamp` |
+| `trace_id`, `span_id`, `flags` | Explicit `trace_id`: that trace, `span_id` (or 0 for a run), flags SAMPLED. Active span: that span's context, including its `span_id` and trace flags. Session: empty |
+| `gen_ai.evaluation.name` | `name` |
+| `gen_ai.evaluation.score.value` | `value` (boolean or double), when given |
+| `gen_ai.evaluation.score.label` | `label`, when given |
+| `gen_ai.evaluation.explanation` | `comment`, when given |
+| `gen_ai.conversation.id` | `session_id`; for a run or span without one, the conversation ID of `session()` around the call, if any |
+| `flashcat.score.subject_type` | `run`, `span` or `session`, always written. The receiver cannot infer it from the trace fields, because a call inside a tool span carries that span's ID while scoring the run |
+| `flashcat.score.source` | `source` (always written; `feedback` by default) |
+| `flashcat.score.author`, `flashcat.score.assessment`, `flashcat.score.id` | `author`, `assessment`, `score_id`, when given |
+| `flashcat.score.metadata` | `metadata` as a JSON string, when given |
+
+Masking and truncation follow §6: L1 by key name and L3 truncation on every string attribute, and L2 on the explanation, which is content. Unlike span content, the explanation is masked whether or not content capture is on. Custom rules passed to `init(masking=...)` apply too.
+
+**Export.** A private `LoggerProvider`, never set as the global provider so the application's own logging is untouched, with a batch processor and an OTLP/HTTP protobuf log exporter. It is created on the first `score()` call, also in scenario C (the existing exporter there sends traces, not logs). Its resource is the trace provider's resource when that is an SDK provider (so the score's application matches the spans), otherwise the scenario A resource. Endpoint (§1): `FLASHCAT_LOGS_ENDPOINT`, then `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, then the traces endpoint with `/v1/traces` replaced by `/v1/logs`. Credentials, gzip, the timeout, bounded retries during shutdown and the counting layer are the same as for spans (§3), and export requests never carry a `traceparent`. `score()` returns `False` and counts in `scores.dropped_unavailable`, with the reason in `scores.pipeline`, when `init` was not called (`not_initialized`), the disable switch is on (`disabled`), `exporter` is `none` (also after init turned export off for a missing application name: `exporter_none`), there is no logs endpoint (`no_endpoint`) or no credentials (`no_api_key`), or shutdown has begun (`shut_down`). The settings of §1 that turn features on or off (code location, traceparent, content capture) do not affect `score()`.
+
+**Diagnostics.** `scores` (§8): `sent`, `dropped_no_subject`, `dropped_invalid`, `dropped_unavailable`, `source_replaced`, `metadata_dropped`, `pipeline` (`active` or the reason above) and `export` (`ok` counts accepted log records, `network`, `http_<code>`, `dropped_timeout`, `rejected_log_records`, `last_error`). The field is absent until `score()` is called.
+
+## 11. Experiments
+
+An experiment runs the application over a platform dataset on the developer's machine (or in CI) and reports one result per sample. Python (since 0.5.0) and Go (since 0.3.0) have runners that follow the same protocol. The runner lives in a subpackage, `flashcat.genai.experiments` in Python and `github.com/flashcatcloud/flashcat-genai-otel/go/experiments` in Go, which the main package never imports; it uses only the standard library (Go also uses the OpenTelemetry modules the SDK already depends on). Applications in production use the main package as before; the only additions there are the handling of two experiment marks at span start and L2 masking of experiment spans (§6).
+
+### 11.1 Experiment marks
+
+The runner stores the experiment ID and the sample's `item_key` under private Context keys (in Go, a context key in an internal package of the module). **At span start** the session processor (§5) writes them to every new span in that scope; when the keys are absent it copies them from an in-process parent span that carries the attributes. A value already on the span is kept.
+
+| Attribute | Where | Value |
+|---|---|---|
+| `flashcat.experiment.id` | The experiment span and every span started inside it | The platform's numeric experiment ID as a decimal string, such as `"12"` |
+| `flashcat.dataset.item_id` | Same | The sample's `item_key` (`it_` and 12 lowercase hex digits) |
+| `flashcat.span.kind` | Experiment span only | `experiment` |
+| `flashcat.experiment.run_index` | Experiment span only | Which repetition of the sample, from 1 (int) |
+| `flashcat.experiment.name`, `flashcat.dataset.name` | Experiment span only | Experiment name, dataset name |
+| `gen_ai.input.messages`, `gen_ai.output.messages` | Experiment span only | The sample input and the task's return value, written like the input and output of the `workflow` / `agent` decorators (§4): one text message holding the JSON text of the value (strings as they are), truncated at 32768 characters with `flashcat.content.input_chars` / `output_chars` and `flashcat.content_truncated`. Written **whatever the content capture switch says**; L2 masking always applies to them (§6) |
+
+- **One trace per record.** The experiment span is started in an empty Context (in Go, a context derived from `context.Background()` that is cancelled with the caller's `ctx`), so it has no parent even when the run starts inside a span or `session()`. Model and tool spans the task creates are its descendants and carry the two marks. With several worker threads or goroutines each record has its own Context, so marks never cross records.
+- If the task raises (Go: returns an error or panics), the experiment span gets status `ERROR` and an exception event, and no output.
+- Local evaluators run after the experiment span ends, still under the marks, so a model call they make is a separate trace that stays out of production views. Summary evaluators run under the experiment ID alone.
+- Marks travel within the process only. Spans from threads the application starts without passing the Context (in Go: code that does not pass the task's `ctx` down), and spans of services the task calls, carry no marks; use a non-production `FLASHCAT_ENVIRONMENT` for experiments. The runner warns when the environment is `prod`.
+
+### 11.2 Configuration
+
+| Setting | Environment variable | Default |
+|---|---|---|
+| Platform address | `FLASHCAT_PLATFORM_URL` | None; required by the runner |
+| Personal token | `FLASHCAT_USER_TOKEN` | None; required by the runner. The platform must have token authentication enabled |
+| Token header name | `FLASHCAT_USER_TOKEN_HEADER` | `X-User-Token` |
+
+Spans still go out with `FLASHCAT_ENDPOINT` and `FLASHCAT_API_KEY` (§1). The runner calls `init()` (Go: `flashcatgenai.Init`) itself when the program has not. Without the platform address or the token, running an experiment, pulling a dataset and creating one fail before sending any request.
+
+### 11.3 Platform API
+
+`POST <FLASHCAT_PLATFORM_URL>/api/n9e-plus/agentobs/<path>` with `Content-Type: application/json` and the token header. Timeout 30 seconds; 310 seconds for `experiment/evaluate` (the platform's upper limit for its evaluate timeout, 300 seconds, plus 10, so the platform always answers first and a slow evaluation is not retried). Responses are `{"dat": ..., "err": ""}`:
+
+- A non-empty `err` (authentication, license, permission) and HTTP 4xx fail at once.
+- Business errors are `dat.error = {"code", "message", "hint"}`. `too_many_requests` and `backend_error` are retried after 2, 8 and 30 seconds; network errors and HTTP 5xx are retried the same way; any other code fails at once. Errors surface with `code`, `message` and `hint`: `ExperimentError` in Python, `*experiments.Error` in Go.
+
+| Path | Request | Response (`dat`) |
+|---|---|---|
+| `dataset/pull` | `{"app", "name", "version": 0, "page": 1, "limit": 500}`; `version` 0 is the latest. Later pages repeat the version the first page returned | `{"dataset": {"id", "app", "name", "unit", "version", "items", "description"}, "items": [sample], "total", "has_more"}`; a sample is `{"item_key", "input", "expected_output", "metadata", ...}` |
+| `dataset/create` | `{"app", "name", "description", "unit": "run", "items": [{"input", "expected_output", "metadata"}]}` | `{"dataset": {...}, "added", "skipped_duplicate", "skipped_too_large"}`; the runner then pulls the returned version to get the item keys. On `already_exists` (typically a retried create whose first attempt went through) the runner pulls the latest version of that dataset |
+| `experiment/create` | `{"app", "env", "dataset_id", "dataset_version", "name", "description", "config", "code_ref", "sdk": "python/<version>" \| "go/<version>", "runs", "items", "evaluators": [{"name", "kind": "local" \| "platform"}]}` | `{"experiment": {"id", ...}, "url", "evaluators": [{"name", "kind", "evaluator_id", "version", "mode": "local" \| "sync" \| "deferred", ...}], "hints": [...]}` |
+| `experiment/evaluate` | `{"experiment_id", "item_key", "run_index", "trace_id", "span_id", "evaluator", "input", "output"}`, once per `sync` platform evaluator and record | `{"score": {"name", "evaluator_id", "version", "data_type", "value", "label", "assessment", "explanation", "status", "status_reason", "score_id"}}` |
+| `experiment/record/add` | `{"experiment_id", "records": [{"item_key", "run_index", "trace_id", "span_id", "status": "ok" \| "error", "error", "duration_ms", "evaluations": [{"name", "data_type", "value", "label", "assessment", "explanation", "error"}]}]}`; `evaluations` holds local evaluators only | `{"accepted", "duplicates", "rejected": [{"index", "code", "message"}], "scores_accepted", "scores_rejected"}`; the platform creates the deferred evaluation tasks of new records. On `batch_too_large` (with the platform's limit in `max`) the runner resends the batch in pieces of `max` records and keeps that size |
+| `experiment/eval/list` | `{"experiment_id", "after_id", "limit": 500, "status": ""}`: tasks with an `id` above `after_id`, in `id` order; `status` `done` returns finished tasks only | `{"items": [{"id", "item_key", "run_index", "trace_id", "evaluator", "evaluator_id", "version", "status", "status_reason", "data_type", "value", "label", "assessment", "explanation", "score_id", "done_at"}], "counts": {"pending", "queued", "ok", "error", "skipped"}, "has_more", "server_time"}` (§11.7) |
+| `experiment/finish` | `{"experiment_id", "status": "finished" \| "failed", "error", "summary_evaluations": [{"name", "value", "label", "assessment", "explanation"}]}`, plus `"wait_seconds"` and `"unevaluated"` when the experiment has deferred evaluators (§11.7) | `{"experiment": {...}, "summary": {...}}` |
+
+`env` is the configured environment (§1), `code_ref` is `git rev-parse --short HEAD` (empty when that fails), and `items` is the number of samples after `sample_size`. `trace_id` and `span_id` are those of the experiment span, as 32 and 16 lowercase hex digits. Recording is idempotent per experiment, `item_key` and `run_index`.
+
+### 11.4 Run order
+
+1. Check `FLASHCAT_PLATFORM_URL` and `FLASHCAT_USER_TOKEN`; initialize the SDK if needed. With the SDK disabled (`FLASHCAT_DISABLED` / `OTEL_SDK_DISABLED`) or no SDK tracer provider, spans would have all-zero IDs and the platform could not tell records apart, so the runner fails without creating the experiment. A missing ingest endpoint only turns export off and is allowed.
+2. `experiment/create`. A refusal (unknown or unsupported evaluator, no permission) fails before the first record runs.
+3. Log the returned hints, and a warning when content capture is off (spans inside the task then have no content, and deferred evaluators cannot read tool arguments and results) or the environment is `prod`.
+4. Run each sample `runs` times with `jobs` threads (Go: `WithMaxConcurrency` goroutines), each record in its own experiment span (§11.1). `duration_ms` is the task's wall time. A task error is recorded as `status = error` with `error` set to `"<type>: <message>"` in Python and the error message in Go (at most 1024 characters), and the run continues; when told to stop on errors (`raise_errors=True`, `WithAbortOnError(true)`) the run stops, the experiment is finished as `failed` and the error is returned or raised.
+5. For each successful record, run the local evaluators (an exception, a returned error or a panic is recorded as an evaluator error), then handle each platform evaluator by the `mode` that `experiment/create` returned: `sync` calls `experiment/evaluate`; `deferred` makes no call and starts as `status = pending`. Evaluators are skipped (`skipped`, `task_error`) for failed records. Records go to `experiment/record/add` in batches, at least every 2 seconds.
+6. Flush the spans, wait for deferred results (§11.7), run the summary evaluators, then `experiment/finish`. If the runner itself fails or is interrupted (Go: `ctx` is cancelled), it still finishes the experiment as `failed` before returning the error; a killed process is closed by the platform after a period without records.
+7. Print a summary to stderr: per evaluator the pass rate with numerator and denominator, the average for numeric results, errors, skipped and pending results; for deferred evaluators how long the run waited and how many results were not evaluated in time; and the experiment URL.
+
+### 11.5 Local evaluator results
+
+Names come from the function name, or `evaluator("name")`, in Python and from `NewEvaluator(name, fn)` in Go, normalized to `^[a-z][a-z0-9_]{0,63}$` (lower case, other characters become `_`, leading non-letters and trailing underscores dropped). Names must be unique across local and platform evaluators.
+
+| Return value (Python / Go) | `data_type` | `value` / `label` | `assessment` |
+|---|---|---|---|
+| `bool` | `boolean` | `value` `true` / `false` | `pass` / `fail` |
+| `int` / `float` (not `bool`, finite); Go integer and float types | `numeric` | `value` | Empty |
+| `str` / `string` | `categorical` | `label` | Empty |
+| `dict` / `map[string]any`, or `EvaluationResult` | `numeric` with a `value` (`boolean` when the value is a `bool`), else `categorical` with a `label`, else `boolean` with only an `assessment` (`value` 1 / 0) | As given | As given: `pass`, `fail` or empty; `explanation` as given |
+| `None` / `nil` or anything else | — | — | Recorded as an error, `unsupported return type` |
+
+### 11.6 Go runner
+
+```go
+ds, err := experiments.PullDataset(ctx, "order-regression")          // WithVersion(3), WithApp("order-ops-agent")
+ds, err = experiments.CreateDataset(ctx, "name", []experiments.Record{{Input: map[string]any{"question": "…"}, ExpectedOutput: "…"}},
+    experiments.WithUnit("run"), experiments.WithDescription(""))
+ds, err = experiments.CreateDatasetFromCSV(ctx, "name", "cases.csv", experiments.CSVColumns{Input: []string{"question"}, ExpectedOutput: []string{"answer"}})
+
+task := func(ctx context.Context, input any, config map[string]any) (any, error) { return myAgent(ctx, input) }
+exact := experiments.NewEvaluator("exact_match", func(ctx context.Context, input, output, expected any) (any, error) {
+    return reflect.DeepEqual(output, expected), nil
+})
+exp, err := experiments.New("retry-fix", task, ds,
+    experiments.WithEvaluators(exact, experiments.RemoteEvaluator("answer_relevance"), experiments.RemoteEvaluator("tool_selection")),
+    experiments.WithSummaryEvaluators(experiments.NewSummaryEvaluator("overall", func(ctx context.Context, rows []experiments.Row) (any, error) { return 0.8, nil })),
+    experiments.WithConfig(map[string]any{"prompt": "v2"}), experiments.WithDescription(""))
+results, err := exp.Run(ctx, experiments.WithMaxConcurrency(4), experiments.WithRuns(1), experiments.WithAbortOnError(false),
+    experiments.WithSampleSize(0), experiments.WithWaitTimeout(120*time.Second))
+fmt.Println(exp.URL())
+```
+
+| Object | Fields |
+|---|---|
+| `Dataset` | `ID int64`, `App`, `Name`, `Unit string`, `Version int`, `Records []Record`, `Description` |
+| `Record` | `ItemKey string`, `Input any`, `ExpectedOutput any` (`nil` when absent), `Metadata map[string]any` |
+| `EvaluationResult` | `Assessment` (`pass` / `fail` / empty), `Value *float64` (1 / 0 for booleans), `Label`, `Explanation`, `Error`, `DataType`, `Status` (`ok` / `skipped` / `error` / `pending`), `StatusReason` |
+| `Results` | `ExperimentID int64`, `URL`, `Rows []Row`, `Summary map[string]any` (from `finish`), `SummaryEvaluations map[string]EvaluationResult`, `WaitSeconds float64`, `Unevaluated int` |
+| `Row` | `ItemKey`, `RunIndex int`, `TraceID`, `SpanID`, `Input`, `Output`, `ExpectedOutput any`, `Evaluations map[string]EvaluationResult`, `Error string`, `DurationMs int64` |
+| `*Error` | `Code`, `Message`, `Hint string`, `Details map[string]any`; returned for platform refusals and for runner errors (`missing_config`, `sdk_disabled`, `no_tracing`, `empty_dataset`, `bad_response`, `network_error`, `http_<status>`); read it with `errors.As` |
+
+- The options are shared by the five functions; each reads the ones that apply to it. `WithMaxConcurrency`, `WithRuns`, `WithAbortOnError`, `WithSampleSize` (0 runs every sample) and `WithWaitTimeout` match Python's `jobs`, `runs`, `raise_errors`, `sample_size` and `wait_timeout`.
+- The task signature is `func(ctx context.Context, input any, config map[string]any) (any, error)`; a returned error or a panic marks the record as failed. Local evaluators are `func(ctx, input, output, expected any) (any, error)`, summary evaluators `func(ctx, rows []Row) (any, error)`.
+- `Input` and `ExpectedOutput` hold decoded JSON (strings, `float64`, `bool`, `[]any`, `map[string]any`).
+- With `WithAbortOnError(true)`, `Run` returns the results so far together with the error.
+
+### 11.7 Deferred evaluators
+
+A platform evaluator that reads more of the run than the input, output and expected output (tool calls, tool definitions, retrieved context, run columns) is evaluated by the platform after the run is stored; `experiment/create` returns it with `mode = deferred`. Span-level and session-level evaluators are refused at create.
+
+1. The runner never calls `experiment/evaluate` for it; the result starts as `status = pending`.
+2. `experiment/record/add` is unchanged; the platform creates one task per new record (`status = ok`) and deferred evaluator.
+3. After the last record and the span flush, the runner polls `experiment/eval/list` every 2 seconds (`has_more` pages are read at once) and merges finished tasks (`ok`, `error`, `skipped`) into the rows. Tasks finish out of `id` order, so each poll starts from just after the last `id` below which every task is finished (requesting all statuses), not after the last `id` returned. Waiting stops when every result arrived, when `counts.pending + counts.queued` is 0, or after `wait_timeout` (120 seconds by default; 0 does not wait). Results still missing are `status = pending`, `status_reason = wait_timeout`: not evaluated in time, not a failure. The call does not keep the experiment alive on the platform, and a failed poll is not retried by the client: the next poll tries again.
+4. A platform without `experiment/eval/list` (HTTP 404 or an `err`) gets one warning; the runner stops waiting and the results stay pending.
+5. `experiment/finish` carries `"wait_seconds"` (how long the runner waited, a float) and `"unevaluated"` (results still missing). The platform keeps evaluating the remaining tasks and the experiment page fills them in.
+6. Records whose task failed have no tasks; their deferred evaluators are `skipped` with `task_error` and are not counted in `unevaluated`.
+
+Not in this version: passing marks across processes, replaying recorded tool results, and span-level or session-level platform evaluators in experiments.

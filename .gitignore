@@ -6,3 +6,6 @@ build/
 .pytest_cache/
 .playwright-mcp/
 .ruff_cache/
+python/tools/mock-traffic/labels/
+python/tools/mock-traffic/run/
+python/tools/mock-traffic/logs/
