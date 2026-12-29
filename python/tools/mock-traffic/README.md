@@ -49,6 +49,7 @@ Every model call sets `max_tokens` and `temperature`; the two OpenAI-compatible 
 | `ctl_transient_retry` | kefu | 3% | `search_faq` times out once (`TimeoutError`) and succeeds on the retry |
 | `loop_max_steps` | order | 3% | `query_logistics` is called with the same argument and gets the same stale result for `MOCK_LAB_STEP_LIMIT` rounds, then `GraphRecursionError`; both agent spans fail |
 | `ctl_poll` | order | 3% | `submit_redirect`, then 4 to 6 `get_task_status` polls whose status moves forward until `succeeded` |
+| `result_error` | order | 4% | `query_logistics` returns `{"success": false, "error_code": "CARRIER_GATEWAY_TIMEOUT", …}` without raising, so the span status stays normal; the reply says the shipment cannot be looked up right now |
 | `big_return` | rag | 7% | `vector_search` returns three full documents (28,000 to 31,000 characters serialized); the answer call's input exceeds 25,000 tokens |
 | `big_return_no_usage` | rag | 1% | Same, but neither model response reports usage |
 | `ctl_fulltext` | rag | 3% | The user asks for a whole handbook; `get_document(doc, mode="full")` returns 12 chapters and the answer (max_tokens 1024) covers each |

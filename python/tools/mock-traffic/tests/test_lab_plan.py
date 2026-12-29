@@ -22,7 +22,7 @@ EXPECTED = {
         "model": {"glm-5.3-flash": 0.75, "kimi-k2.6": 0.25},
     },
     "order": {
-        "scenario": {"loop_max_steps": 0.03, "ctl_poll": 0.03, "normal": 0.94},
+        "scenario": {"loop_max_steps": 0.03, "ctl_poll": 0.03, "result_error": 0.04, "normal": 0.90},
         "polls": {"4": 0.01, "5": 0.01, "6": 0.01},
         "model": {"deepseek-flash": 0.80, "deepseek-v4-pro": 0.20},
     },

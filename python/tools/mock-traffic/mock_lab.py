@@ -67,7 +67,7 @@ class InvalidOrderIdError(ValueError):
 
 SCENARIOS: dict[str, dict[str, float]] = {
     "kefu": {"retry_error": 0.04, "ctl_transient_retry": 0.03},
-    "order": {"loop_max_steps": 0.03, "ctl_poll": 0.03},
+    "order": {"loop_max_steps": 0.03, "ctl_poll": 0.03, "result_error": 0.04},
     "rag": {"big_return": 0.07, "big_return_no_usage": 0.01, "ctl_fulltext": 0.03, "truncation": 0.05, "knowledge_gap": 0.12},
 }
 DIMENSION_RATES: dict[str, dict[str, float]] = {"kefu": {"paste": 0.05}}  # independent of the scenario, not in the sum
@@ -479,7 +479,7 @@ class Recorder:
             raise
 
     def call_tool(self, fn: Callable, name: str, args: dict):
-        entry = {"name": name, "args": dict(args), "chars": None, "error": False}
+        entry = {"name": name, "args": dict(args), "chars": None, "error": False, "result_error": False}
         self.tools.append(entry)
         try:
             result = fn(**args)
@@ -487,6 +487,7 @@ class Recorder:
             entry["error"] = True
             raise
         entry["chars"] = serialized_length(result)
+        entry["result_error"] = isinstance(result, dict) and result.get("success") is False
         return result
 
     def call_llm(self, reply: dict, call: Callable):
@@ -511,17 +512,18 @@ class Recorder:
         usages = [c["usage"] for c in self.llm]
         inputs = [u["input_tokens"] for u in usages if u]
         chars = [t["chars"] for t in tools if t["chars"] is not None]
-        tool_errors = sum(1 for t in tools if t["error"])
+        raised = sum(1 for t in tools if t["error"])
+        failed = [t["error"] or t["result_error"] for t in tools]  # raised, or returned an error payload with a normal span status
         err = self.root_error
         return {
             "spans": self.agents + len(self.llm) + self.embeddings + len(tools),
             "llm_calls": len(self.llm),
             "tool_calls": len(tools),
-            "tool_errors": tool_errors,
-            "error_spans": self.agent_errors + tool_errors + sum(1 for c in self.llm if c["error"]),
+            "tool_errors": sum(failed),
+            "error_spans": self.agent_errors + raised + sum(1 for c in self.llm if c["error"]),
             "repeat_tool_calls": repeat,
             "repeat_tool": repeat_tool,
-            "retry_after_error": sum(1 for a, b in zip(tools, tools[1:]) if a["error"] and b["name"] == a["name"]),
+            "retry_after_error": sum(1 for f, a, b in zip(failed, tools, tools[1:]) if f and b["name"] == a["name"]),
             "truncated_calls": sum(1 for c in self.llm if c["finish"] == "length"),
             "max_steps_exit": isinstance(err, GraphRecursionError),
             "root_status": "error" if err is not None else "ok",
@@ -836,6 +838,7 @@ KEFU_TOOLS = [
         "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "检索内容"}}, "required": ["query"]}}},
 ]
 PLANNER_SYSTEM = "你是订单运营助手的规划模块。把用户的请求拆成处理步骤，只输出 JSON。"
+LOGISTICS_RESULT_ERROR = {"success": False, "error_code": "CARRIER_GATEWAY_TIMEOUT", "message": "承运商接口 3 秒内没有响应"}
 SPECIALIST_SYSTEM = "你是物流专员，可以查询物流轨迹、提交改派和查询改派任务的状态。拿到结果后用一句话回复用户。"
 ORDER_TOOLS = [
     {"type": "function", "function": {
@@ -1028,6 +1031,8 @@ class OrderFlow(_OpenAIFlow):
         @genai.tool("query_logistics")
         def query_logistics(order_id: str):
             self.pause(0.05, 0.3)
+            if self.run.design["scenario"] == "result_error":
+                return dict(LOGISTICS_RESULT_ERROR)
             return dict({"order_id": order_id}, **self.run.data["logistics"])
 
         @genai.tool("submit_redirect")
@@ -1087,7 +1092,7 @@ class OrderFlow(_OpenAIFlow):
                 logistics={"carrier": rng.choice(["顺丰", "中通", "京东物流"]), "node": f"{city}转运中心",
                            "status": "in_transit" if stuck else rng.choice(["in_transit", "out_for_delivery"]),
                            "updated_at": f"{updated:%Y-%m-%d %H:%M}"},
-                final=rng.choice(corpus.LOGISTICS_REPLIES).format(city=city),
+                final=rng.choice(corpus.LOGISTICS_FAILED if d["scenario"] == "result_error" else corpus.LOGISTICS_REPLIES).format(city=city),
                 plan=json.dumps({"steps": ["query_logistics", "reply_user", "notify_user"], "owner": "logistics-specialist"}, ensure_ascii=False))
         return RunState(d, session, question, rec, data)
 

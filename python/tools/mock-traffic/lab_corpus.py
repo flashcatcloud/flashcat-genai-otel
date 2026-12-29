@@ -274,6 +274,10 @@ LOGISTICS_REPLIES = [
     "包裹已到达{city}派送站点，快递员会在今天下午送达。",
     "包裹正在发往{city}，受天气影响预计晚到半天，已为您登记催件。",
 ]
+LOGISTICS_FAILED = [
+    "暂时查不到这个包裹的物流信息，请稍后再试。",
+    "物流信息暂时无法获取，我已经记录下来，稍后会再通知您。",
+]
 REDIRECT_REPLIES = [
     "改派已受理，包裹将改送到{address}，预计后天送达。",
     "改派申请已处理完成，新地址为{address}，快递员会按新地址派送。",
@@ -663,7 +667,7 @@ def all_texts() -> list[str]:
 
     for v in (ITEMS, CITIES, DISTRICTS, STREETS, INTENTS, TONES, ORDER_LOOKUP_FAILED, [s for _, s in ORDER_STATUSES],
               _TRACK_EVENTS, _CHAT_USER, _CHAT_AGENT, _COLORS, _SPECS, SHIPMENT_QUESTIONS, REDIRECT_QUESTIONS,
-              LOGISTICS_REPLIES, REDIRECT_REPLIES, KB_TOPICS, KB_SYSTEM_DEPTS, GAP_TOPICS, GAP_ANSWERS, FULLTEXT_QUESTIONS,
+              LOGISTICS_REPLIES, LOGISTICS_FAILED, REDIRECT_REPLIES, KB_TOPICS, KB_SYSTEM_DEPTS, GAP_TOPICS, GAP_ANSWERS, FULLTEXT_QUESTIONS,
               _CLAUSES, _SUPPLEMENTS):
         walk(v)
     return out

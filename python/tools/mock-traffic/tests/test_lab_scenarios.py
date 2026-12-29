@@ -30,6 +30,7 @@ CASES = [
     ("order-normal", "order", "scenario=normal", 1),
     ("order-loop_max_steps", "order", "scenario=loop_max_steps", 1),
     ("order-ctl_poll", "order", "scenario=ctl_poll", 1),
+    ("order-result_error", "order", "scenario=result_error", 1),
     ("rag-normal", "rag", "scenario=normal", 1),
     ("rag-big_return", "rag", "scenario=big_return", 1),
     ("rag-big_return_no_usage", "rag", "scenario=big_return_no_usage", 1),
@@ -332,6 +333,16 @@ def test_order_loop_max_steps(runs):
         "spans": 27, "llm_calls": 13, "tool_calls": 12, "repeat_tool_calls": 11, "repeat_tool": "query_logistics",
         "max_steps_exit": True, "root_status": "error", "root_error_type": "GraphRecursionError", "error_spans": 2}
     assert exp["max_input_tokens"] < 2000
+
+
+def test_order_result_error(runs):
+    spans, label = runs["order-result_error"]["spans"], label_of(runs["order-result_error"])
+    _, _, _, inner = order_parts(spans)
+    tool = by_op(inner, "execute_tool")[0]
+    assert tool["status"] != ERROR  # the tool returned normally; only the payload says it failed
+    assert json.loads(tool["attrs"]["gen_ai.tool.call.result"])["error_code"] == "CARRIER_GATEWAY_TIMEOUT"
+    exp = label["expect"]
+    assert (exp["tool_errors"], exp["error_spans"], exp["root_status"]) == (1, 0, "ok")
 
 
 def test_order_ctl_poll(runs):
