@@ -26,8 +26,9 @@ Precedence follows this order. **Explicit arguments > `FLASHCAT_*` > standard `O
 | VCS revision | `FLASHCAT_VCS_REVISION` | `vcs.ref.head.revision` in `OTEL_RESOURCE_ATTRIBUTES` | None | Blank means unset. Written only when set (§2) |
 | Code location | `FLASHCAT_CODE_LOCATION` | — | On | `true / false` (also `1 / 0`, `yes / no`, `on / off`). Other values are reported as a problem and fall back to the default. See §4 |
 | traceparent on model requests | `FLASHCAT_PROPAGATE_TRACEPARENT` | — | On | Same values as the code location switch. See §4.4 |
+| Accept experiment marks | `FLASHCAT_ACCEPT_EXPERIMENT` | — | Off | Same values as the code location switch. Environment variable only, no init argument. Python (since 0.7.0) and Go (since 0.4.0). See §11.8 |
 
-The last four settings (service version, VCS revision, code location, traceparent on model requests) are implemented in Python first (`init(service_version=, vcs_revision=, code_location=, propagate_traceparent=)`, since 0.3.0). The other languages will follow. In Python, `service.version` / `vcs.ref.head.revision` passed in `resource_attributes` count as explicit arguments.
+Four settings (service version, VCS revision, code location, traceparent on model requests) are implemented in Python first (`init(service_version=, vcs_revision=, code_location=, propagate_traceparent=)`, since 0.3.0). The other languages will follow. In Python, `service.version` / `vcs.ref.head.revision` passed in `resource_attributes` count as explicit arguments.
 
 ## 2. Initialization
 
@@ -136,7 +137,7 @@ When the switch is on (the default, §1), HTTP requests sent while an instrument
 - The attributes are `gen_ai.conversation.id` (preserve an existing value on the span), `user.id`, and `flashcat.tag.<k>`.
 - Child spans also inherit these three kinds of attributes when the parent span is in the same process and carries them. This works in environments such as Java Agent, where the application and processor use different class loaders and private Context keys cannot pass between them.
 - **Baggage is off by default** because it travels downstream in HTTP headers, including to model providers. Set `propagate=true` to write baggage with the keys `gen_ai.conversation.id` and `user.id`.
-- The experiment marks `flashcat.experiment.id` and `flashcat.dataset.item_id` (§11) are handled in the same place, with the same inheritance from an in-process parent.
+- The experiment marks `flashcat.experiment.id`, `flashcat.dataset.item_id` and `flashcat.experiment.exec` (§11.1) are handled in the same place, with the same inheritance from an in-process parent.
 - `orphan_inference_spans` counts spans with no parent and with `gen_ai.operation.name` set to `chat / text_completion / generate_content / embeddings` at span start.
 
 ### 5.1 AI root marker
@@ -190,6 +191,7 @@ The return value of `init()` has the same structure as `diagnostics()`, with the
   "vcs_revision": "9f1c2ab",
   "code_location": true,
   "propagate_traceparent": {"enabled": true, "hooks": ["httpx.Client.send", "requests.Session.send"], "pending": ["aiohttp"]},
+  "accept_experiment": false,
   "problems": [],
   "notes": [],
   "provider": {"situation": "A", "exporter_mode": "add", "metrics": "add"},
@@ -208,6 +210,7 @@ The return value of `init()` has the same structure as `diagnostics()`, with the
 
 - `sdk.language` is one of `python / nodejs / go / java`.
 - `service_version`, `vcs_revision`, `code_location`, and `propagate_traceparent` report the effective values of the §1 settings (Python first, other languages follow). `propagate_traceparent.hooks` lists the patched client methods, `pending` lists installed client libraries that have not been imported yet (they are patched on import), an optional `failed` maps a hook to its install error, and an optional `errors` (`count`, `last` exception type) counts errors raised inside hooks while handling requests. `semantics.annotate_dropped` counts what annotate dropped (`tool_definitions`: calls whose definitions could not be serialized; `request`: ignored request entries).
+- `accept_experiment` is the effective value of `FLASHCAT_ACCEPT_EXPERIMENT` (Python and Go).
 - `scores` appears only after the first `score()` call (§10). `export` there counts log records, separately from the span counts in the top-level `export`.
 - `instrumentations[].source` is one of `upstream / native / openinference / flashcat`. When different sources instrument different APIs in the same library, report separate entries and distinguish them with the optional `api` field (in Java, the Java Agent instruments openai-java's `chat_completions` and `embeddings`, while the Flashcat extension instruments `responses`). The `status` values are `installed / not_present / disabled / skipped_conflict / skipped_version / instrumentation_not_installed / already_instrumented / failed`, plus `loaded_before_init` (the target library in Node.js loaded before initialization, so it could not be patched) and `not_patched` (runtime confirms the library is in use but the patch did not take effect, for example when Next.js, webpack, or esbuild bundled it in Node.js. The status changes from `installed` to `not_patched` at runtime).
 - In the following cases, the application can run normally and diagnostics can look normal while model data is missing. Add a `problems` entry and log one WARN line per cause.
@@ -285,25 +288,26 @@ Masking and truncation follow §6: L1 by key name and L3 truncation on every str
 
 ## 11. Experiments
 
-An experiment runs the application over a platform dataset on the developer's machine (or in CI) and reports one result per sample. Python (since 0.5.0) and Go (since 0.3.0) have runners that follow the same protocol. The runner lives in a subpackage, `flashcat.genai.experiments` in Python and `github.com/flashcatcloud/flashcat-genai-otel/go/experiments` in Go, which the main package never imports; it uses only the standard library (Go also uses the OpenTelemetry modules the SDK already depends on). Applications in production use the main package as before; the only additions there are the handling of two experiment marks at span start and L2 masking of experiment spans (§6).
+An experiment runs the application over a platform dataset on the developer's machine (or in CI) and reports one result per sample. Python (since 0.5.0) and Go (since 0.3.0) have runners that follow the same protocol. The runner lives in a subpackage, `flashcat.genai.experiments` in Python and `github.com/flashcatcloud/flashcat-genai-otel/go/experiments` in Go, which the main package never imports; it uses only the standard library (Go also uses the OpenTelemetry modules the SDK already depends on). Applications in production use the main package as before; the only additions there are the handling of experiment marks at span start, L2 masking of experiment spans (§6), and the ways for a running service to receive marks (§11.8).
 
 ### 11.1 Experiment marks
 
-The runner stores the experiment ID and the sample's `item_key` under private Context keys (in Go, a context key in an internal package of the module). **At span start** the session processor (§5) writes them to every new span in that scope; when the keys are absent it copies them from an in-process parent span that carries the attributes. A value already on the span is kept.
+The runner stores the experiment ID and the sample's `item_key` under private Context keys (in Go, a context key in an internal package of the module). Marks from outside the process (§11.8) add an execution number. **At span start** the session processor (§5) writes them to every new span in that scope; when the keys are absent it copies them from an in-process parent span that carries the attributes. A value already on the span is kept. The execution number belongs to its experiment ID: when the Context has an experiment ID and no execution number, the parent's execution number is not copied.
 
 | Attribute | Where | Value |
 |---|---|---|
 | `flashcat.experiment.id` | The experiment span and every span started inside it | The platform's numeric experiment ID as a decimal string, such as `"12"` |
 | `flashcat.dataset.item_id` | Same | The sample's `item_key` (`it_` and 12 lowercase hex digits) |
+| `flashcat.experiment.exec` | Spans marked from outside the process (§11.8); never written by the runner | The execution number `<run_index>.<attempt>`: which repetition of the sample, and which attempt at that repetition (a rerun adds one). Both are decimal integers from 1, matching `^[1-9][0-9]{0,3}\.[1-9][0-9]{0,3}$`, such as `"2.1"` |
 | `flashcat.span.kind` | Experiment span only | `experiment` |
 | `flashcat.experiment.run_index` | Experiment span only | Which repetition of the sample, from 1 (int) |
 | `flashcat.experiment.name`, `flashcat.dataset.name` | Experiment span only | Experiment name, dataset name |
 | `gen_ai.input.messages`, `gen_ai.output.messages` | Experiment span only | The sample input and the task's return value, written like the input and output of the `workflow` / `agent` decorators (§4): one text message holding the JSON text of the value (strings as they are), truncated at 32768 characters with `flashcat.content.input_chars` / `output_chars` and `flashcat.content_truncated`. Written **whatever the content capture switch says**; L2 masking always applies to them (§6) |
 
-- **One trace per record.** The experiment span is started in an empty Context (in Go, a context derived from `context.Background()` that is cancelled with the caller's `ctx`), so it has no parent even when the run starts inside a span or `session()`. Model and tool spans the task creates are its descendants and carry the two marks. With several worker threads or goroutines each record has its own Context, so marks never cross records.
+- **One trace per record.** The experiment span is started in an empty Context (in Go, a context derived from `context.Background()` that is cancelled with the caller's `ctx`), so it has no parent even when the run starts inside a span or `session()`. Model and tool spans the task creates are its descendants and carry the two marks (experiment ID and `item_key`). With several worker threads or goroutines each record has its own Context, so marks never cross records.
 - If the task raises (Go: returns an error or panics), the experiment span gets status `ERROR` and an exception event, and no output.
 - Local evaluators run after the experiment span ends, still under the marks, so a model call they make is a separate trace that stays out of production views. Summary evaluators run under the experiment ID alone.
-- Marks travel within the process only. Spans from threads the application starts without passing the Context (in Go: code that does not pass the task's `ctx` down), and spans of services the task calls, carry no marks; use a non-production `FLASHCAT_ENVIRONMENT` for experiments. The runner warns when the environment is `prod`.
+- The runner's marks travel within the process only. Spans from threads the application starts without passing the Context (in Go: code that does not pass the task's `ctx` down), and spans of services the task calls, carry no marks (the runner does not hand its marks to the task or to HTTP clients); use a non-production `FLASHCAT_ENVIRONMENT` for experiments. The runner warns when the environment is `prod`.
 
 ### 11.2 Configuration
 
@@ -402,4 +406,28 @@ A platform evaluator that reads more of the run than the input, output and expec
 5. `experiment/finish` carries `"wait_seconds"` (how long the runner waited, a float) and `"unevaluated"` (results still missing). The platform keeps evaluating the remaining tasks and the experiment page fills them in.
 6. Records whose task failed have no tasks; their deferred evaluators are `skipped` with `task_error` and are not counted in `unevaluated`.
 
-Not in this version: passing marks across processes, replaying recorded tool results, and span-level or session-level platform evaluators in experiments.
+### 11.8 Marks from outside the process
+
+When the tested application is a running service, its spans join the experiment through three marks: the experiment ID, the `item_key` and the execution number (§11.1). Python since 0.7.0 and Go since 0.4.0; TypeScript and Java do not have this yet. A service gets the marks in one of two ways.
+
+**From the request headers.** The caller sends them as W3C baggage, with the attribute names as keys:
+
+```
+baggage: flashcat.experiment.id=12,flashcat.dataset.item_id=it_000000000001,flashcat.experiment.exec=2.1
+```
+
+1. The baggage has to be in the Context the spans start from. An OpenTelemetry HTTP server instrumentation does that. Without one, use the SDK's middleware: `genai.WSGIMiddleware(app)` and `genai.ASGIMiddleware(app)` in Python (ASGI covers HTTP and WebSocket), `flashcatgenai.HTTPMiddleware(next)` for `net/http` in Go.
+   - The middleware runs the request with the `traceparent` and `baggage` headers extracted by the global propagator into its Context, and for WSGI also while the server iterates over the response. In Go, W3C Trace Context and Baggage are used when the process has set no propagator. It creates no span and writes no attributes, and requests without these headers pass through unchanged.
+   - When a span is already active, it stays the parent and only the baggage is added.
+   - The caller's sampling decision applies, as with any continued trace: with the default sampler, a request whose `traceparent` is not sampled records no spans.
+2. With `FLASHCAT_ACCEPT_EXPERIMENT` on (§1, **off by default**), the session processor writes the marks at span start when neither the Context keys of §11.1, the in-process parent nor the span itself carries an experiment ID or `item_key`. The experiment ID and the `item_key` are written only when both are present and well formed (a positive decimal integer of at most 19 digits; at most 64 letters, digits, `_` or `-`). A malformed execution number is dropped and the other two are kept. With the switch off, baggage is never read.
+
+The switch is off by default because anyone who can set the header can take their traffic out of production views, metrics and online evaluation. Who may send marks is decided by the service's own authentication; turn it on for internal entry points only.
+
+**By an explicit call.** Services that get the marks in their own way, such as a chat session or a queue job, enter them in code. The switch does not apply.
+
+- Python: `with genai.experiment_mark(experiment_id, item_key, exec):` (`experiment_id` may be an `int`). Go: `ctx = flashcatgenai.WithExperimentMark(ctx, experimentID, itemKey, exec)`.
+- Unlike the runner's scope, the call keeps the surrounding Context: the current span stays the parent and `session()` still applies. The marks take precedence over marks around the call and in baggage.
+- All three arguments are required and checked with the formats above. With an invalid argument nothing changes and a warning is logged, once per argument per process; nothing is raised.
+
+Not in this version: handing the runner's marks to the task or to outgoing requests, replaying recorded tool results, and span-level or session-level platform evaluators in experiments.
