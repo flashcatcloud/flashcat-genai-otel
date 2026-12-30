@@ -363,6 +363,44 @@ func TestMarksStayWithTheirRecordConcurrently(t *testing.T) {
 	}
 }
 
+// The runner's records are found by trace ID: their spans carry two marks and no execution number, whatever marks the
+// caller's context has and with FLASHCAT_ACCEPT_EXPERIMENT on.
+func TestRunnerSpansCarryNoExecutionNumber(t *testing.T) {
+	t.Setenv("FLASHCAT_ACCEPT_EXPERIMENT", "true") // Before useTracing creates the span processor.
+	rec := useTracing(t)
+	captureOutput(t)
+	fp := newFakePlatform(t)
+	usePlatform(t, fp)
+	ds, err := PullDataset(context.Background(), "order-regression")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp, err := New("no-exec", func(ctx context.Context, _ any, _ map[string]any) (any, error) {
+		_, step := otel.Tracer("app").Start(ctx, "step")
+		step.End()
+		return "ok", nil
+	}, ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exp.Run(flashcatgenai.WithExperimentMark(context.Background(), "99", "it_caller", "3.1")); err != nil {
+		t.Fatal(err)
+	}
+	spans := rec.Ended()
+	if len(spans) != 6 { // Three samples, each with an experiment span and a step.
+		t.Fatalf("got %d spans", len(spans))
+	}
+	for _, s := range spans {
+		a := attrs(s)
+		if a["flashcat.experiment.id"].AsString() != "12" || !strings.HasPrefix(a["flashcat.dataset.item_id"].AsString(), "it_00000000000") {
+			t.Fatalf("%s: %v", s.Name(), a)
+		}
+		if v, ok := a["flashcat.experiment.exec"]; ok {
+			t.Fatalf("%s carries execution number %s", s.Name(), v.Emit())
+		}
+	}
+}
+
 func sortedStrings(s []string) []string {
 	out := append([]string(nil), s...)
 	for i := range out {

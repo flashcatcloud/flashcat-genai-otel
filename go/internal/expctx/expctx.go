@@ -1,16 +1,18 @@
 // Package expctx is the private link between the SDK and its experiment runner (package experiments).
 //
-// The runner puts the experiment ID and the sample's item key into the context with With; the SDK's span processor
-// reads them with From at span start and writes flashcat.experiment.id and flashcat.dataset.item_id on the span
-// (contract §11.1). The package also lets the runner reach the process's SDK handle without a public API.
+// The runner puts the experiment ID and the sample's item key into the context with With; WithExperimentMark in the SDK
+// adds the execution number with WithExec. The SDK's span processor reads them with From at span start and writes
+// flashcat.experiment.id, flashcat.dataset.item_id and flashcat.experiment.exec on the span (contract §11.1).
+// The package also lets the runner reach the process's SDK handle without a public API.
 package expctx
 
 import "context"
 
-// Attribute keys of the two experiment marks.
+// Attribute keys of the experiment marks. The baggage keys have the same names (contract §11.8).
 const (
 	AttrExperimentID = "flashcat.experiment.id"
 	AttrItemID       = "flashcat.dataset.item_id"
+	AttrExec         = "flashcat.experiment.exec"
 )
 
 type key struct{}
@@ -18,23 +20,30 @@ type key struct{}
 type marks struct {
 	experimentID string
 	itemKey      string
+	exec         string
 }
 
-// With returns a context carrying the experiment marks. An empty itemKey marks spans with the experiment ID only.
+// With returns a context carrying the experiment marks of a run inside the runner's process, which has no execution
+// number. An empty itemKey marks spans with the experiment ID only.
 func With(ctx context.Context, experimentID, itemKey string) context.Context {
+	return WithExec(ctx, experimentID, itemKey, "")
+}
+
+// WithExec is With plus the execution number, "<run_index>.<attempt>".
+func WithExec(ctx context.Context, experimentID, itemKey, exec string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, key{}, marks{experimentID: experimentID, itemKey: itemKey})
+	return context.WithValue(ctx, key{}, marks{experimentID: experimentID, itemKey: itemKey, exec: exec})
 }
 
-// From returns the marks stored by With, or empty strings.
-func From(ctx context.Context) (experimentID, itemKey string) {
+// From returns the marks stored by With or WithExec, or empty strings.
+func From(ctx context.Context) (experimentID, itemKey, exec string) {
 	if ctx == nil {
-		return "", ""
+		return "", "", ""
 	}
 	m, _ := ctx.Value(key{}).(marks)
-	return m.experimentID, m.itemKey
+	return m.experimentID, m.itemKey, m.exec
 }
 
 var sdkFunc func() any

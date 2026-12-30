@@ -14,6 +14,7 @@ type Diagnostics struct {
 	ServiceName      string                  `json:"service_name"` // Marshals as null when empty.
 	Environment      string                  `json:"environment"`
 	Endpoint         string                  `json:"endpoint"` // Marshals as null when empty.
+	AcceptExperiment bool                    `json:"accept_experiment"`
 	Problems         []string                `json:"problems"`
 	Notes            []string                `json:"notes"`
 	Provider         ProviderInfo            `json:"provider"`
@@ -64,6 +65,7 @@ func (d Diagnostics) MarshalJSON() ([]byte, error) {
 		ServiceName      *string                 `json:"service_name"`
 		Environment      string                  `json:"environment"`
 		Endpoint         *string                 `json:"endpoint"`
+		AcceptExperiment bool                    `json:"accept_experiment"`
 		Problems         []string                `json:"problems"`
 		Notes            []string                `json:"notes"`
 		Provider         ProviderInfo            `json:"provider"`
@@ -71,8 +73,8 @@ func (d Diagnostics) MarshalJSON() ([]byte, error) {
 		Instrumentations []InstrumentationStatus `json:"instrumentations"`
 		Export           ExportStats             `json:"export"`
 		Semantics        SemanticsStats          `json:"semantics"`
-	}{SDK: d.SDK, Enabled: d.Enabled, Environment: d.Environment, Problems: d.Problems, Notes: d.Notes, Provider: d.Provider,
-		Content: d.Content, Instrumentations: d.Instrumentations, Export: d.Export, Semantics: d.Semantics}
+	}{SDK: d.SDK, Enabled: d.Enabled, Environment: d.Environment, AcceptExperiment: d.AcceptExperiment, Problems: d.Problems,
+		Notes: d.Notes, Provider: d.Provider, Content: d.Content, Instrumentations: d.Instrumentations, Export: d.Export, Semantics: d.Semantics}
 	if d.ServiceName != "" {
 		out.ServiceName = &d.ServiceName
 	}

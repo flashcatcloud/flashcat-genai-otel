@@ -20,8 +20,14 @@ import (
 // These in-process tests need no fresh global placeholder.
 func useRecorder(t *testing.T, content bool) *tracetest.SpanRecorder {
 	t.Helper()
+	return useProcessor(t, content, sessionProcessor{})
+}
+
+// useProcessor is useRecorder with a configured session processor.
+func useProcessor(t *testing.T, content bool, sp sessionProcessor) *tracetest.SpanRecorder {
+	t.Helper()
 	rec := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sessionProcessor{}), sdktrace.WithSpanProcessor(rec))
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sp), sdktrace.WithSpanProcessor(rec))
 	prev := otel.GetTracerProvider()
 	otel.SetTracerProvider(tp)
 	old := global.content.Load()

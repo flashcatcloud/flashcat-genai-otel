@@ -98,17 +98,23 @@ const nestedInferenceProblem = "手工 llm / embedding span 里又有被插桩�
 // sessionProcessor handles only span starts. It adds session attributes and experiment marks (contract §11.1) to spans
 // started within their scope and inherits them from in-process parent spans. It also sets the AI root marker and counts
 // orphan inference spans.
-type sessionProcessor struct{}
+type sessionProcessor struct {
+	// acceptExperiment is FLASHCAT_ACCEPT_EXPERIMENT: spans without marks from the context or the parent take them from
+	// baggage (contract §11.8). Baggage is not read otherwise.
+	acceptExperiment bool
+}
 
-func (sessionProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan) {
+func (sp sessionProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan) {
 	defer func() { _ = recover() }() // Keep SDK failures from affecting application code.
 	var conv, user string
 	var tags map[string]string
 	if v, ok := parent.Value(sessionKey{}).(*sessionValue); ok && v != nil {
 		conv, user, tags = v.conv, v.user, v.tags
 	}
-	// Experiment marks (contract §11.1) set by the experiment runner.
-	expID, itemKey := expctx.From(parent)
+	// Experiment marks (contract §11.1) set by the experiment runner or WithExperimentMark.
+	expID, itemKey, exec := expctx.From(parent)
+	// Marks in the context without an execution number come from the runner: do not complete them with the parent's.
+	inheritExec := expID == "" && exec == ""
 	// Inherit session attributes and experiment marks from an in-process SDK parent span even if the private context
 	// keys are unavailable. Context values take precedence.
 	var inherited map[string]string
@@ -127,6 +133,8 @@ func (sessionProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan
 				expID = kv.Value.Emit()
 			case k == expctx.AttrItemID && itemKey == "":
 				itemKey = kv.Value.Emit()
+			case k == expctx.AttrExec && inheritExec:
+				exec = kv.Value.Emit()
 			case strings.HasPrefix(k, attrTagPrefix):
 				if _, own := tags[strings.TrimPrefix(k, attrTagPrefix)]; !own {
 					if inherited == nil {
@@ -137,7 +145,7 @@ func (sessionProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan
 			}
 		}
 	}
-	hasConv, hasExp, hasItem, op, oiKind := false, false, false, "", ""
+	hasConv, hasExp, hasItem, hasExec, op, oiKind := false, false, false, false, "", ""
 	spanAttrs := s.Attributes()
 	for _, kv := range spanAttrs {
 		switch string(kv.Key) {
@@ -147,11 +155,16 @@ func (sessionProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan
 			hasExp = true
 		case expctx.AttrItemID:
 			hasItem = true
+		case expctx.AttrExec:
+			hasExec = true
 		case attrOperationName:
 			op = kv.Value.AsString()
 		case "openinference.span.kind":
 			oiKind = kv.Value.AsString()
 		}
+	}
+	if sp.acceptExperiment && expID == "" && itemKey == "" && !hasExp && !hasItem {
+		expID, itemKey, exec = baggageMarks(parent)
 	}
 	var attrs []attribute.KeyValue
 	if conv != "" && !hasConv {
@@ -171,6 +184,9 @@ func (sessionProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan
 	}
 	if itemKey != "" && !hasItem {
 		attrs = append(attrs, attribute.String(expctx.AttrItemID, itemKey))
+	}
+	if exec != "" && !hasExec {
+		attrs = append(attrs, attribute.String(expctx.AttrExec, exec))
 	}
 	// Check ancestry for every span because a regular span can sit between two GenAI spans.
 	parentSC := s.Parent()

@@ -56,6 +56,8 @@ type globalState struct {
 	processorCreated atomic.Bool
 	// nestedWarned records whether the nested inference span warning has been logged. Each cause is logged once.
 	nestedWarned atomic.Bool
+	// markWarned holds the WithExperimentMark arguments whose warning has been logged. Each is logged once.
+	markWarned sync.Map
 }
 
 func newGlobalState() *globalState {
@@ -128,6 +130,7 @@ func baseDiagnostics() Diagnostics {
 func initLocked(ctx context.Context, s *settings) *SDK {
 	d := baseDiagnostics()
 	d.ServiceName, d.Environment, d.Endpoint = s.serviceName, s.environment, s.endpoint
+	d.AcceptExperiment = s.acceptExperiment && !s.disabled
 	d.Problems = append(d.Problems, s.problems...)
 	sdk := &SDK{shutdownTO: s.shutdownTimeout, lifecycle: s.lifecycle}
 
@@ -286,7 +289,7 @@ func setupTracing(ctx context.Context, s *settings, sdk *SDK, d *Diagnostics) {
 	if tp != nil {
 		alreadyFlashcat := situation == "C" && global.processorCreated.Load()
 		if !alreadyFlashcat {
-			tp.RegisterSpanProcessor(sessionProcessor{})
+			tp.RegisterSpanProcessor(sessionProcessor{acceptExperiment: s.acceptExperiment})
 		}
 		if mode == ExporterAdd {
 			switch {
@@ -524,6 +527,7 @@ func NewSpanProcessor(opts ...Option) sdktrace.SpanProcessor {
 		slog.Warn("flashcat-genai-otel: NewSpanProcessor 参数非法，只做会话处理", "error", err.Error())
 		return p
 	}
+	p.session.acceptExperiment = s.acceptExperiment
 	p.lifecycle, p.shutdownTO = s.lifecycle, s.shutdownTimeout
 	for _, problem := range s.problems {
 		slog.Warn("flashcat-genai-otel: " + problem)

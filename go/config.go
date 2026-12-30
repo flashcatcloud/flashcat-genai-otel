@@ -143,9 +143,11 @@ type settings struct {
 	shutdownTimeout time.Duration
 	debug           bool
 	disabled        bool
-	knownHosts      []string
-	problems        []string
-	lifecycle       *exportLifecycle
+	// acceptExperiment is set from the environment only (contract §11.8).
+	acceptExperiment bool
+	knownHosts       []string
+	problems         []string
+	lifecycle        *exportLifecycle
 }
 
 func env(name string) string { return strings.TrimSpace(os.Getenv(name)) }
@@ -231,6 +233,20 @@ func truthy(v string) bool {
 		return true
 	}
 	return false
+}
+
+// switchFromEnv reads an on/off FLASHCAT_* switch. Invalid values are reported as a problem and fall back to def.
+func switchFromEnv(name string, def bool) (on bool, problem string) {
+	raw := env(name)
+	switch strings.ToLower(raw) {
+	case "":
+		return def, ""
+	case "1", "true", "yes", "on":
+		return true, ""
+	case "0", "false", "no", "off":
+		return false, ""
+	}
+	return def, fmt.Sprintf("%s=%q 不是合法取值（true / false），按默认值 %t 处理", name, raw, def)
 }
 
 // resolve parses configuration. Only invalid explicit options return an error. Other issues go into problems.
@@ -344,6 +360,12 @@ func resolve(opts []Option) (*settings, error) {
 		key = ""
 	}
 	s.apiKey = key
+
+	on, problem := switchFromEnv("FLASHCAT_ACCEPT_EXPERIMENT", false)
+	s.acceptExperiment = on
+	if problem != "" {
+		s.problems = append(s.problems, problem)
+	}
 
 	s.disabled = truthy(env("FLASHCAT_DISABLED")) || truthy(env("OTEL_SDK_DISABLED"))
 
