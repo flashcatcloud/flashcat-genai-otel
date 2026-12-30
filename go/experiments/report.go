@@ -2,6 +2,7 @@ package experiments
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -25,18 +26,19 @@ type recordEval struct {
 }
 
 // recordIn is a record as experiment/record/add takes it. Its run is named by TraceID and SpanID, or by Attempt and Link
-// when the platform finds it by the marks.
+// when the platform finds it by the marks; only then does it carry the output.
 type recordIn struct {
-	ItemKey     string       `json:"item_key"`
-	RunIndex    int          `json:"run_index"`
-	Attempt     int          `json:"attempt,omitempty"`
-	Link        string       `json:"link,omitempty"`
-	TraceID     string       `json:"trace_id,omitempty"`
-	SpanID      string       `json:"span_id,omitempty"`
-	Status      string       `json:"status"`
-	Error       string       `json:"error"`
-	DurationMs  int64        `json:"duration_ms"`
-	Evaluations []recordEval `json:"evaluations"`
+	ItemKey     string          `json:"item_key"`
+	RunIndex    int             `json:"run_index"`
+	Attempt     int             `json:"attempt,omitempty"`
+	Link        string          `json:"link,omitempty"`
+	TraceID     string          `json:"trace_id,omitempty"`
+	SpanID      string          `json:"span_id,omitempty"`
+	Status      string          `json:"status"`
+	Error       string          `json:"error"`
+	Output      json.RawMessage `json:"output,omitempty"`
+	DurationMs  int64           `json:"duration_ms"`
+	Evaluations []recordEval    `json:"evaluations"`
 }
 
 // reporter collects finished records on the goroutine that runs the experiment and sends them in batches with
@@ -63,6 +65,10 @@ func (rp *reporter) add(ctx context.Context, row Row) {
 	if rp.byMark {
 		// The attempt is explicit, so that a resent batch never becomes the rerun of a record voided in the meantime.
 		rec.Attempt, rec.Link = runnerAttempt, "mark"
+		// The output is what the caller got; the record's runs may each have another one.
+		if rec.Output = json.RawMessage("null"); row.Error == "" {
+			rec.Output = reportedOutput(row.Output)
+		}
 	} else {
 		rec.TraceID, rec.SpanID = row.TraceID, row.SpanID
 	}
@@ -110,13 +116,22 @@ func (rp *reporter) flush(ctx context.Context) {
 			}
 			continue
 		}
+		var again []recordIn
 		for _, r := range dat.Rejected {
+			if i, ok := number(r["index"]); ok && r["code"] == "output_too_large" && i >= 0 && int(i) < len(chunk) {
+				rec := chunk[int(i)]
+				if rec.Output, ok = shorterOutput(rec.Output); ok {
+					again = append(again, rec)
+					continue
+				}
+			}
 			rp.failed++
 			rp.warn("rejected:"+stringOf(r["code"]), fmt.Sprintf("record rejected: %s: %s", stringOf(r["code"]), stringOf(r["message"])))
 		}
 		for _, r := range dat.ScoresRejected {
 			rp.warn("score:"+stringOf(r["code"]), fmt.Sprintf("evaluation result rejected: %v", r))
 		}
+		rp.pending = append(again, rp.pending...)
 	}
 }
 

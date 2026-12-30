@@ -2,6 +2,7 @@ package experiments
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,12 +10,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/flashcatcloud/flashcat-genai-otel/go/internal/expctx"
 )
 
 const attrExec = "flashcat.experiment.exec"
@@ -96,12 +100,19 @@ func TestWhatEachModeReports(t *testing.T) {
 				for _, x := range b["records"].([]any) {
 					records++
 					m := x.(map[string]any)
-					if got := keys(m, "attempt", "link", "trace_id", "span_id"); got != recordKeys {
+					if got := keys(m, "attempt", "link", "output", "trace_id", "span_id"); got != recordKeys {
 						t.Fatalf("record: %s", got)
 					}
 					if byMark {
 						if m["attempt"] != 1.0 || m["link"] != "mark" || m["trace_id"] != nil || m["span_id"] != nil {
 							t.Fatalf("record linked by the marks: %v", m)
+						}
+						want := any("ok")
+						if m["status"] == "error" {
+							want = nil
+						}
+						if output, ok := m["output"]; !ok || output != want {
+							t.Fatalf("output: %v", m)
 						}
 					} else if keys(m, "trace_id", "span_id") != recordKeys || m["trace_id"] == nil || m["span_id"] == nil {
 						t.Fatalf("record linked by trace: %v", m)
@@ -326,4 +337,150 @@ func TestRegistrationAndEvaluatorSpecsGoToCreate(t *testing.T) {
 		{"name": "root_cause", "data_type": "categorical", "value": null, "label": "correct", "assessment": "", "explanation": "", "error": ""},
 		{"name": "steps", "data_type": "numeric", "value": 3, "label": "", "assessment": "", "explanation": "", "error": ""},
 		{"name": "exact_match", "data_type": "boolean", "value": false, "label": "", "assessment": "fail", "explanation": "", "error": ""}]`)
+}
+
+// The output of a record goes through the experiment span's serialization, truncation and masking, and stays valid JSON.
+func TestReportedOutput(t *testing.T) {
+	useTracing(t) // Initializes the SDK, whose masking rules apply.
+	long := strings.Repeat("中", 40000)
+	for _, c := range []struct {
+		value any
+		want  string
+	}{
+		{nil, `null`},
+		{5, `5`},
+		{false, `false`},
+		{map[string]any{"answer": "mail a@b.com", "steps": 3}, `{"answer":"mail [REDACTED:email]","steps":3}`},
+		{json.RawMessage(`{"id":6222021234567890}`), `{"id":[REDACTED:bank_card]}`}, // Masking broke the JSON: the text goes out.
+		{`{"a": 1}`, `{"a": 1}`},
+		{"call 13800138000", `call [REDACTED:phone]`},
+		{long, strings.Repeat("中", 32768) + truncatedMark},
+		{[]string{long}, `["` + strings.Repeat("中", 32766) + truncatedMark},
+	} {
+		got := reportedOutput(c.value)
+		if !json.Valid(got) {
+			t.Fatalf("not JSON: %.80s", got)
+		}
+		text := string(got)
+		_ = json.Unmarshal(got, &text) // A string is compared by its text.
+		if text != c.want {
+			t.Fatalf("%.40v: got %.80s, want %.80s", c.value, text, c.want)
+		}
+		// The span has the same text before the export pipeline masks it.
+		span := firstText(t, contentAttrs(c.value, true)[0].Value.AsString())
+		if masked, _ := expctx.Mask(span); masked != text {
+			t.Fatalf("%.40v: span %.80s, record %.80s", c.value, masked, text)
+		}
+	}
+	if got := string(reportedOutput(`{"a": 1}`)); got != `"{\"a\": 1}"` {
+		t.Fatalf("a string stays a string: %s", got)
+	}
+
+	if got, ok := shorterOutput(textJSON(strings.Repeat("x", 400) + truncatedMark)); !ok || string(got) != `"`+strings.Repeat("x", 200)+truncatedMark+`"` {
+		t.Fatalf("shorter: %s", got)
+	}
+	for _, raw := range []json.RawMessage{nil, json.RawMessage("null"), textJSON(strings.Repeat("x", 100))} {
+		if got, ok := shorterOutput(raw); ok {
+			t.Fatalf("nothing left to cut in %s, got %s", raw, got)
+		}
+	}
+}
+
+func TestAnOutputOverThePlatformLimitIsCutNotLost(t *testing.T) {
+	useTracing(t)
+	logs, summary := captureOutput(t)
+	fp := newFakePlatform(t)
+	usePlatform(t, fp)
+	fp.maxOutput = 1024
+	ds, err := PullDataset(context.Background(), "order-regression")
+	if err != nil {
+		t.Fatal(err)
+	}
+	answers := map[string]any{"q1": "short", "q2": strings.Repeat("中", 5000), "q3": map[string]any{"k": strings.Repeat("y", 3000)}}
+	exp, err := New("limits", func(_ context.Context, input any, _ map[string]any) (any, error) {
+		return answers[input.(map[string]any)["question"].(string)], nil
+	}, ds, WithMode(ModeLocal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := exp.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, final := map[string]int{}, map[string]any{}
+	for _, b := range fp.bodies("experiment/record/add") {
+		for _, x := range b["records"].([]any) {
+			m := x.(map[string]any)
+			key := m["item_key"].(string)
+			sent[key]++
+			final[key] = m["output"]
+		}
+	}
+	if final["it_000000000001"] != "short" || sent["it_000000000001"] != 1 { // Only the rejected ones are sent again.
+		t.Fatalf("%v, sent %v", final["it_000000000001"], sent)
+	}
+	for key, head := range map[string]string{"it_000000000002": "中", "it_000000000003": `{"k":"yyy`} {
+		output, _ := final[key].(string)
+		b, _ := marshalJSON(output)
+		if !strings.HasPrefix(output, head) || !strings.HasSuffix(output, truncatedMark) || strings.Count(output, "[truncated]") != 1 ||
+			!utf8.ValidString(output) || len(b) > 1024 || len(b) <= 512 {
+			t.Fatalf("%s: %d bytes, %.60s", key, len(b), output)
+		}
+	}
+	if out := logs.String() + summary.String(); strings.Contains(out, "rejected") || strings.Contains(out, "could not be reported") {
+		t.Fatal(out)
+	}
+	if res.Rows[1].Output != answers["q2"] { // Rows keep the task's return value.
+		t.Fatalf("row output: %.60v", res.Rows[1].Output)
+	}
+}
+
+func TestAPartialRunNamesItsSamples(t *testing.T) {
+	for _, mode := range []string{"", ModeInproc, ModeRemote} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			useTracing(t)
+			captureOutput(t)
+			fp := newFakePlatform(t)
+			usePlatform(t, fp)
+			pullDataset := func() *Dataset {
+				ds, err := PullDataset(context.Background(), "order-regression")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ds
+			}
+			// create runs ds and returns the body of its experiment/create.
+			create := func(ds *Dataset, opts ...Option) map[string]any {
+				task := func(context.Context, any, map[string]any) (any, error) { return "x", nil }
+				var defs []Option
+				if mode != "" {
+					defs = append(defs, WithMode(mode))
+				}
+				exp, err := New("part", task, ds, defs...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := exp.Run(context.Background(), opts...); err != nil {
+					t.Fatal(err)
+				}
+				bodies := fp.bodies("experiment/create")
+				return bodies[len(bodies)-1]
+			}
+			ds := pullDataset()
+			for _, n := range []int{0, 3, 4} {
+				if b := create(ds, WithSampleSize(n)); b["items"] != 3.0 || b["item_keys"] != nil {
+					t.Fatalf("full run, sample size %d: %v", n, b)
+				}
+			}
+			b := create(ds, WithSampleSize(2))
+			jsonEq(t, []any{b["items"], b["item_keys"]}, `[2, ["it_000000000001", "it_000000000002"]]`)
+			ds.Records = ds.Records[1:]
+			b = create(ds)
+			jsonEq(t, []any{b["items"], b["item_keys"]}, `[2, ["it_000000000002", "it_000000000003"]]`)
+
+			fp.skipped = 1 // The platform left a sample out of the pull: a full run of what was pulled is partial too.
+			b = create(pullDataset())
+			jsonEq(t, []any{b["items"], b["item_keys"]}, `[3, ["it_000000000001", "it_000000000002", "it_000000000003"]]`)
+		})
+	}
 }

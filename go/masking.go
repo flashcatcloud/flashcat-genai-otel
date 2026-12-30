@@ -200,6 +200,11 @@ func truncateUTF8(s string, limit int) (string, bool) {
 	return s[:cut], true
 }
 
+// mask applies L2 and L3 to one content value and reports whether L3 cut it.
+func (m *masker) mask(content string) (string, bool) {
+	return truncateUTF8(m.maskContent(content), m.truncate)
+}
+
 // maskAttrs returns the rewritten attributes. changed includes any masking or truncation, and truncated indicates L3 truncation.
 func (m *masker) maskAttrs(attrs []attribute.KeyValue, content bool) ([]attribute.KeyValue, bool, bool) {
 	var out []attribute.KeyValue

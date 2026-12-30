@@ -3,7 +3,7 @@
 // The runner puts the experiment ID and the sample's item key into the context with With. WithExec adds the execution
 // number: for WithExperimentMark in the SDK, and for the task of an experiment on a running service. The SDK's span processor reads them with From at span start and writes
 // flashcat.experiment.id, flashcat.dataset.item_id and flashcat.experiment.exec on the span (contract §11.1).
-// The package also lets the runner reach the process's SDK handle without a public API.
+// The package also lets the runner reach the process's SDK handle and its masking rules without a public API.
 package expctx
 
 import "context"
@@ -57,4 +57,18 @@ func SDK() any {
 		return nil
 	}
 	return sdkFunc()
+}
+
+var maskFunc func(string) (string, bool)
+
+// SetMaskFunc is called once by the SDK package's init to register how content is masked.
+func SetMaskFunc(f func(string) (string, bool)) { maskFunc = f }
+
+// Mask applies the content rules and the size limit of the SDK's masking configuration (contract §6, L2 and L3), and
+// reports whether the size limit cut the value.
+func Mask(content string) (string, bool) {
+	if maskFunc == nil {
+		return content, false
+	}
+	return maskFunc(content)
 }

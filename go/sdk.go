@@ -38,6 +38,16 @@ func init() {
 		}
 		return global.sdk
 	})
+	expctx.SetMaskFunc(func(content string) (string, bool) {
+		global.mu.Lock()
+		sdk := global.sdk
+		global.mu.Unlock()
+		if sdk == nil {
+			m, _ := newMasker(MaskingConfig{}) // The defaults always compile.
+			return m.mask(content)
+		}
+		return sdk.masker.mask(content)
+	})
 }
 
 type globalState struct {
@@ -75,6 +85,7 @@ type SDK struct {
 	shutdownTO     time.Duration
 	shutdownOnce   sync.Once
 	lifecycle      *exportLifecycle
+	masker         *masker
 }
 
 // ContentCaptureEnabled reports whether content capture is enabled. Before Init, it checks the environment
@@ -132,7 +143,7 @@ func initLocked(ctx context.Context, s *settings) *SDK {
 	d.ServiceName, d.Environment, d.Endpoint = s.serviceName, s.environment, s.endpoint
 	d.AcceptExperiment = s.acceptExperiment && !s.disabled
 	d.Problems = append(d.Problems, s.problems...)
-	sdk := &SDK{shutdownTO: s.shutdownTimeout, lifecycle: s.lifecycle}
+	sdk := &SDK{shutdownTO: s.shutdownTimeout, lifecycle: s.lifecycle, masker: s.compiled}
 
 	if s.disabled {
 		d.Notes = append(d.Notes, "FLASHCAT_DISABLED / OTEL_SDK_DISABLED 已开启，未做任何事")

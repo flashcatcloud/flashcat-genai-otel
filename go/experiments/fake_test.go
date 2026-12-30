@@ -65,11 +65,13 @@ type fakePlatform struct {
 	evalListCalls  int
 	onEvalList     func(fp *fakePlatform, n int) // Runs under the lock before the n-th (1-based) eval/list answer.
 	evalListStatus int                           // Non-zero: eval/list answers with this HTTP status.
+	skipped        int                           // Samples of the version that dataset/pull leaves out, such as expired ones.
+	maxOutput      int                           // max_item_bytes: record/add rejects a longer output.
 }
 
 func newFakePlatform(t *testing.T) *fakePlatform {
 	fp := &fakePlatform{queued: map[string][]fakeReply{}, created: map[string][]map[string]any{}, pageCap: 1000,
-		deferred: map[string]bool{}}
+		deferred: map[string]bool{}, maxOutput: 262144}
 	for i := 1; i <= 3; i++ {
 		fp.items = append(fp.items, map[string]any{"item_key": fmt.Sprintf("it_%012x", i), "input": map[string]any{"question": fmt.Sprintf("q%d", i)},
 			"expected_output": fmt.Sprintf("a%d", i), "expected_from": "", "expected_reviewed": true,
@@ -173,7 +175,7 @@ func (fp *fakePlatform) handle(path string, body map[string]any) (int, any) {
 			start = len(items)
 		}
 		return ok(map[string]any{"dataset": map[string]any{"id": id, "app": body["app"], "name": name, "unit": "run",
-			"version": version, "items": len(items), "description": "d"}, "items": items[start:end], "total": len(items),
+			"version": version, "items": len(items) + fp.skipped, "description": "d"}, "items": items[start:end], "total": len(items),
 			"has_more": end < len(items)})
 	case "dataset/create":
 		name, _ := body["name"].(string)
@@ -215,8 +217,13 @@ func (fp *fakePlatform) handle(path string, body map[string]any) (int, any) {
 	case "experiment/record/add":
 		recs, _ := body["records"].([]any)
 		scores, created := 0, 0
-		for _, r := range recs {
+		rejected := []any{}
+		for i, r := range recs {
 			m, _ := r.(map[string]any)
+			if b, _ := marshalJSON(m["output"]); len(b) > fp.maxOutput {
+				rejected = append(rejected, map[string]any{"index": i, "code": "output_too_large", "message": "output too large"})
+				continue
+			}
 			evs, _ := m["evaluations"].([]any)
 			scores += len(evs)
 			if m["status"] != "ok" {
@@ -233,7 +240,7 @@ func (fp *fakePlatform) handle(path string, body map[string]any) (int, any) {
 				created++
 			}
 		}
-		return ok(map[string]any{"accepted": len(recs), "duplicates": 0, "rejected": []any{}, "scores_accepted": scores,
+		return ok(map[string]any{"accepted": len(recs) - len(rejected), "duplicates": 0, "rejected": rejected, "scores_accepted": scores,
 			"scores_rejected": []any{}, "deferred_created": created})
 	case "experiment/eval/list":
 		fp.evalListCalls++

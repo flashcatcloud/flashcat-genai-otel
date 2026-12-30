@@ -387,6 +387,14 @@ func (e *Experiment) Run(ctx context.Context, opts ...Option) (*Results, error) 
 		"sdk": "go/" + flashcatgenai.Version, "runs": o.runs, "items": len(records), "evaluators": reqEvals,
 	}
 	maps.Copy(body, e.registration)
+	if len(records) < max(e.dataset.Total, len(e.dataset.Records)) {
+		// Only part of the version runs: name the samples, so the platform can tell which records are missing.
+		keys := make([]string, 0, len(records))
+		for _, r := range records {
+			keys = append(keys, r.ItemKey)
+		}
+		body["item_keys"] = keys
+	}
 	var created createdExperiment
 	if err := c.call(ctx, "experiment/create", body, &created, callOpts{}); err != nil {
 		return nil, err

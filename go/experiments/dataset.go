@@ -28,6 +28,7 @@ type Dataset struct {
 	Version     int
 	Records     []Record
 	Description string
+	Total       int // Samples in this version on the platform. Records can hold fewer; 0 when unknown.
 }
 
 // Record is one sample. ItemKey is the platform's stable ID, written on the experiment spans as flashcat.dataset.item_id.
@@ -85,6 +86,7 @@ type datasetMeta struct {
 	Name        string `json:"name"`
 	Unit        string `json:"unit"`
 	Version     int    `json:"version"`
+	Items       int    `json:"items"`
 	Description string `json:"description"`
 }
 
@@ -126,7 +128,7 @@ func pull(ctx context.Context, c *client, app, name string, version int) (*Datas
 		}
 	}
 	ds := &Dataset{ID: meta.ID, App: meta.App, Name: meta.Name, Unit: meta.Unit, Version: meta.Version, Records: records,
-		Description: meta.Description}
+		Description: meta.Description, Total: meta.Items}
 	if ds.App == "" {
 		ds.App = app
 	}
