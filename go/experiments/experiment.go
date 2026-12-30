@@ -48,6 +48,13 @@ const (
 	deferredCaptureNote = "; deferred platform evaluators cannot read tool arguments and results either"
 )
 
+// Where the application runs (WithMode).
+const (
+	ModeInproc = "inproc" // In the task itself, in this process. The default.
+	ModeLocal  = "local"  // As a service started for the experiment.
+	ModeRemote = "remote" // As a service that is already online.
+)
+
 // summaryOut receives the summary printed at the end of a run. A variable for tests.
 var summaryOut io.Writer = os.Stderr
 
@@ -93,6 +100,10 @@ type Experiment struct {
 	config      map[string]any
 	evaluators  []Evaluator
 	summary     []SummaryEvaluator
+	// byMark is true when the application is a running service: the platform finds a record's runs by the marks, not by the
+	// experiment span's trace.
+	byMark       bool
+	registration map[string]any // Fields sent with experiment/create only when an option gave them.
 
 	mu  sync.Mutex
 	id  int64
@@ -100,7 +111,8 @@ type Experiment struct {
 }
 
 // New defines an experiment over a dataset from PullDataset, CreateDataset or CreateDatasetFromCSV. Options:
-// WithEvaluators, WithSummaryEvaluators, WithConfig, WithDescription. Nothing is sent to the platform until Run.
+// WithEvaluators, WithSummaryEvaluators, WithConfig, WithDescription, WithMode, WithBatch, WithBaseline, WithDeclared,
+// WithRule. Nothing is sent to the platform until Run.
 func New(name string, task Task, ds *Dataset, opts ...Option) (*Experiment, error) {
 	o := resolveOptions(opts)
 	name = strings.TrimSpace(name)
@@ -121,6 +133,11 @@ func New(name string, task Task, ds *Dataset, opts ...Option) (*Experiment, erro
 	}
 	if len(b) > maxConfigBytes {
 		return nil, fmt.Errorf("experiments: config is %d bytes; the platform keeps at most %d", len(b), maxConfigBytes)
+	}
+	switch o.mode {
+	case "", ModeInproc, ModeLocal, ModeRemote:
+	default:
+		return nil, fmt.Errorf("experiments: WithMode takes %s, %s or %s, not %q", ModeInproc, ModeLocal, ModeRemote, o.mode)
 	}
 	seen := map[string]bool{}
 	var dupes []string
@@ -153,7 +170,37 @@ func New(name string, task Task, ds *Dataset, opts ...Option) (*Experiment, erro
 		sseen[ev.name] = true
 	}
 	return &Experiment{name: name, description: o.description, task: task, dataset: ds, config: cfg,
-		evaluators: append([]Evaluator(nil), o.evaluators...), summary: append([]SummaryEvaluator(nil), o.summary...)}, nil
+		evaluators: append([]Evaluator(nil), o.evaluators...), summary: append([]SummaryEvaluator(nil), o.summary...),
+		byMark: o.mode == ModeLocal || o.mode == ModeRemote, registration: registration(o)}, nil
+}
+
+// registration returns the experiment/create fields that the options gave. The platform has the defaults of the others and
+// checks the values.
+func registration(o *options) map[string]any {
+	out := map[string]any{}
+	if o.mode != "" {
+		out["mode"] = o.mode
+	}
+	if o.batch != "" {
+		out["batch"] = o.batch
+	}
+	if o.baseline {
+		out["baseline"] = true
+	}
+	if o.declared != (Declared{}) {
+		out["declared"] = o.declared
+	}
+	if o.rule != "" {
+		out["rule"] = o.rule
+	}
+	return out
+}
+
+// createEvaluator is an evaluator as experiment/create takes it.
+type createEvaluator struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	EvaluatorSpec
 }
 
 // ID returns the platform's experiment ID once Run created the experiment, else 0.
@@ -326,21 +373,22 @@ func (e *Experiment) Run(ctx context.Context, opts ...Option) (*Results, error) 
 		return nil, &Error{Code: "empty_dataset", Message: fmt.Sprintf("dataset %q has no records", e.dataset.Name)}
 	}
 
-	reqEvals := make([]map[string]string, 0, len(e.evaluators))
+	reqEvals := make([]createEvaluator, 0, len(e.evaluators))
 	for _, ev := range e.evaluators {
 		kind := "local"
 		if ev.remote {
 			kind = "platform"
 		}
-		reqEvals = append(reqEvals, map[string]string{"name": ev.name, "kind": kind})
+		reqEvals = append(reqEvals, createEvaluator{Kind: kind, Name: ev.name, EvaluatorSpec: ev.spec})
 	}
-	var created createdExperiment
-	err = c.call(ctx, "experiment/create", map[string]any{
+	body := map[string]any{
 		"app": e.dataset.App, "env": env, "dataset_id": e.dataset.ID, "dataset_version": e.dataset.Version,
 		"name": e.name, "description": e.description, "config": e.config, "code_ref": codeRef(ctx),
 		"sdk": "go/" + flashcatgenai.Version, "runs": o.runs, "items": len(records), "evaluators": reqEvals,
-	}, &created, callOpts{})
-	if err != nil {
+	}
+	maps.Copy(body, e.registration)
+	var created createdExperiment
+	if err := c.call(ctx, "experiment/create", body, &created, callOpts{}); err != nil {
 		return nil, err
 	}
 	id, ok := experimentID(created.Experiment["id"])
@@ -376,21 +424,26 @@ func (r *run) warnSetup(hints []any, diag flashcatgenai.Diagnostics, env string)
 	for _, h := range hints {
 		slog.Warn("flashcat experiments: " + stringOf(h))
 	}
-	if !flashcatgenai.ContentCaptureEnabled() {
+	// These two are about the application's own spans, which another process sends unless the mode is inproc.
+	if !r.exp.byMark && !flashcatgenai.ContentCaptureEnabled() {
 		msg := contentOffWarning
 		if r.deferred {
 			msg += deferredCaptureNote
 		}
 		slog.Warn("flashcat experiments: " + msg)
 	}
-	if env == "prod" {
+	if !r.exp.byMark && env == "prod" {
 		slog.Warn("flashcat experiments: the environment is prod (FLASHCAT_ENVIRONMENT); spans the experiment marks cannot " +
 			"reach (code that does not pass the task's ctx down) would count as production traffic. Use a non-production " +
 			"environment name for experiments")
 	}
 	if !diag.Enabled {
+		missing := "no traces"
+		if r.exp.byMark {
+			missing = "no experiment spans, only the service's own"
+		}
 		slog.Warn("flashcat experiments: span export is not enabled (check FLASHCAT_ENDPOINT and FLASHCAT_API_KEY); the " +
-			"experiment page will have results but no traces")
+			"experiment page will have results but " + missing)
 	}
 	if diag.ServiceName != "" && diag.ServiceName != r.exp.dataset.App {
 		slog.Warn(fmt.Sprintf("flashcat experiments: the dataset belongs to %q but spans are sent as %q", r.exp.dataset.App, diag.ServiceName))
@@ -482,6 +535,7 @@ func (r *run) runRecords(base context.Context, records []Record, o *options) ([]
 		}
 	}
 	rep := newReporter(r.c, r.id, local, r.warnOnce)
+	rep.byMark = r.exp.byMark
 	var aborted, fatal error
 	done := func(res unitResult) {
 		if res.fatal != nil {
@@ -576,6 +630,10 @@ func (r *run) runUnit(base context.Context, u unit) (res unitResult) {
 		attribute.String(attrExperimentName, e.name),
 		attribute.String(attrDatasetName, e.dataset.Name),
 	}
+	mark := newMark(r.idText, u.rec.ItemKey, u.runIndex)
+	if e.byMark {
+		attrs = append(attrs, attribute.String(expctx.AttrExec, mark.Exec))
+	}
 	attrs = append(attrs, contentAttrs(u.rec.Input, false)...)
 	spanCtx, span := r.tracer.Start(markCtx, "experiment "+e.name, trace.WithAttributes(attrs...),
 		trace.WithSpanKind(trace.SpanKindInternal))
@@ -586,8 +644,9 @@ func (r *run) runUnit(base context.Context, u unit) (res unitResult) {
 		return res
 	}
 	cfg := maps.Clone(e.config)
+	taskCtx := taskContext(spanCtx, mark, e.byMark)
 	started := time.Now()
-	out, taskErr := callTask(spanCtx, e.task, u.rec.Input, cfg)
+	out, taskErr := callTask(taskCtx, e.task, u.rec.Input, cfg)
 	row := Row{ItemKey: u.rec.ItemKey, RunIndex: u.runIndex, TraceID: sc.TraceID().String(), SpanID: sc.SpanID().String(),
 		Input: u.rec.Input, ExpectedOutput: u.rec.ExpectedOutput, DurationMs: time.Since(started).Milliseconds()}
 	if taskErr != nil {
@@ -604,7 +663,8 @@ func (r *run) runUnit(base context.Context, u unit) (res unitResult) {
 	}
 	span.End()
 	// Evaluators run after the experiment span ends, still under the marks: a span they start (a model call made by an
-	// evaluator) is a separate trace that stays out of production views.
+	// evaluator) is a separate trace that stays out of production views. It has no execution number in any mode, so its
+	// cost is never counted as the tested run's.
 	if taskErr != nil {
 		row.Evaluations = make(map[string]EvaluationResult, len(r.evals))
 		for _, ev := range r.evals {
@@ -652,10 +712,14 @@ func (r *run) evaluate(ctx context.Context, row Row) map[string]EvaluationResult
 			var dat struct {
 				Score platformScore `json:"score"`
 			}
-			err := r.c.call(ctx, "experiment/evaluate", map[string]any{
-				"experiment_id": r.id, "item_key": row.ItemKey, "run_index": row.RunIndex, "trace_id": row.TraceID,
-				"span_id": row.SpanID, "evaluator": ev.name, "input": jsonable(row.Input), "output": jsonable(row.Output),
-			}, &dat, callOpts{timeout: evaluateTimeout})
+			body := map[string]any{"experiment_id": r.id, "item_key": row.ItemKey, "run_index": row.RunIndex,
+				"evaluator": ev.name, "input": jsonable(row.Input), "output": jsonable(row.Output)}
+			if r.exp.byMark {
+				body["attempt"] = runnerAttempt
+			} else {
+				body["trace_id"], body["span_id"] = row.TraceID, row.SpanID
+			}
+			err := r.c.call(ctx, "experiment/evaluate", body, &dat, callOpts{timeout: evaluateTimeout})
 			if err != nil {
 				code := ""
 				var pe *Error

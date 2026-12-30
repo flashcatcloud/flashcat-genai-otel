@@ -1,7 +1,7 @@
 package flashcatgenai
 
 // Version is the SDK version used in telemetry.distro.version, the semantic span scope version, and diagnostics.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 const (
 	distroName = "flashcat-genai-otel"

@@ -363,8 +363,8 @@ func TestMarksStayWithTheirRecordConcurrently(t *testing.T) {
 	}
 }
 
-// The runner's records are found by trace ID: their spans carry two marks and no execution number, whatever marks the
-// caller's context has and with FLASHCAT_ACCEPT_EXPERIMENT on.
+// Records of an in-process experiment are found by trace ID: their spans carry two marks and no execution number, whatever
+// marks the caller's context has and with FLASHCAT_ACCEPT_EXPERIMENT on.
 func TestRunnerSpansCarryNoExecutionNumber(t *testing.T) {
 	t.Setenv("FLASHCAT_ACCEPT_EXPERIMENT", "true") // Before useTracing creates the span processor.
 	rec := useTracing(t)
@@ -961,6 +961,8 @@ func TestRunAndNewValidation(t *testing.T) {
 		{"x", task, ds, []Option{WithEvaluators(NewEvaluator("__1", func(context.Context, any, any, any) (any, error) { return true, nil }))}, "no letters"},
 		{"x", task, ds, []Option{WithEvaluators(Evaluator{})}, "evaluators take"},
 		{"x", task, ds, []Option{WithSummaryEvaluators(NewSummaryEvaluator("s", nil))}, "no function"},
+		{"x", task, ds, []Option{WithMode("linked")}, "WithMode"},
+		{"x", task, ds, []Option{WithEvaluators(RemoteEvaluator("answer_relevance").WithSpec(EvaluatorSpec{DataType: "numeric"}))}, "WithSpec"},
 	}
 	for _, c := range cases {
 		if _, err := New(c.name, c.task, c.ds, c.opts...); err == nil || !strings.Contains(err.Error(), c.want) {

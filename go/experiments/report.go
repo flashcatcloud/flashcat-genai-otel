@@ -24,11 +24,15 @@ type recordEval struct {
 	Error       string `json:"error"`
 }
 
+// recordIn is a record as experiment/record/add takes it. Its run is named by TraceID and SpanID, or by Attempt and Link
+// when the platform finds it by the marks.
 type recordIn struct {
 	ItemKey     string       `json:"item_key"`
 	RunIndex    int          `json:"run_index"`
-	TraceID     string       `json:"trace_id"`
-	SpanID      string       `json:"span_id"`
+	Attempt     int          `json:"attempt,omitempty"`
+	Link        string       `json:"link,omitempty"`
+	TraceID     string       `json:"trace_id,omitempty"`
+	SpanID      string       `json:"span_id,omitempty"`
 	Status      string       `json:"status"`
 	Error       string       `json:"error"`
 	DurationMs  int64        `json:"duration_ms"`
@@ -41,6 +45,7 @@ type reporter struct {
 	c       *client
 	id      int64
 	local   []string
+	byMark  bool // The application is a running service: records are linked by the marks.
 	pending []recordIn
 	last    time.Time
 	batch   int // Lowered when the platform answers batch_too_large with its record_batch_max.
@@ -53,8 +58,14 @@ func newReporter(c *client, id int64, local []string, warn func(key, msg string)
 }
 
 func (rp *reporter) add(ctx context.Context, row Row) {
-	rec := recordIn{ItemKey: row.ItemKey, RunIndex: row.RunIndex, TraceID: row.TraceID, SpanID: row.SpanID, Status: "ok",
-		Error: row.Error, DurationMs: row.DurationMs, Evaluations: []recordEval{}}
+	rec := recordIn{ItemKey: row.ItemKey, RunIndex: row.RunIndex, Status: "ok", Error: row.Error, DurationMs: row.DurationMs,
+		Evaluations: []recordEval{}}
+	if rp.byMark {
+		// The attempt is explicit, so that a resent batch never becomes the rerun of a record voided in the meantime.
+		rec.Attempt, rec.Link = runnerAttempt, "mark"
+	} else {
+		rec.TraceID, rec.SpanID = row.TraceID, row.SpanID
+	}
 	if row.Error != "" {
 		rec.Status = "error"
 	} else {

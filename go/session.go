@@ -113,7 +113,8 @@ func (sp sessionProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteS
 	}
 	// Experiment marks (contract §11.1) set by the experiment runner or WithExperimentMark.
 	expID, itemKey, exec := expctx.From(parent)
-	// Marks in the context without an execution number come from the runner: do not complete them with the parent's.
+	// Marks in the context without an execution number come from the runner, which leaves it out on purpose: do not complete
+	// them with the parent's.
 	inheritExec := expID == "" && exec == ""
 	// Inherit session attributes and experiment marks from an in-process SDK parent span even if the private context
 	// keys are unavailable. Context values take precedence.

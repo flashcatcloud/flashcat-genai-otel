@@ -17,6 +17,11 @@ type options struct {
 	evaluators []Evaluator
 	summary    []SummaryEvaluator
 	config     map[string]any
+	mode       string
+	batch      string
+	baseline   bool
+	declared   Declared
+	rule       string
 	// Runs.
 	concurrency  int
 	runs         int
@@ -61,6 +66,31 @@ func WithSummaryEvaluators(evs ...SummaryEvaluator) Option {
 
 // WithConfig records what this experiment changed (any JSON object up to 16 KB). The task receives it as config.
 func WithConfig(cfg map[string]any) Option { return func(o *options) { o.config = cfg } }
+
+// WithMode says where the application runs: ModeInproc (the default), ModeLocal or ModeRemote. With the last two the task
+// calls a service and hands it the record's marks with InjectHeaders or MarkFromContext; the platform then finds the
+// record's runs by the marks instead of the experiment span's trace (contract §11.9).
+func WithMode(mode string) Option { return func(o *options) { o.mode = mode } }
+
+// WithBatch names the experiments that are run together to be compared, such as a baseline and its candidates.
+func WithBatch(batch string) Option { return func(o *options) { o.batch = batch } }
+
+// WithBaseline makes this experiment the one the others of its batch are compared with. It needs WithBatch, and a batch
+// has one baseline.
+func WithBaseline(baseline bool) Option { return func(o *options) { o.baseline = baseline } }
+
+// Declared holds the versions under test. The platform checks the ones given against the runs.
+type Declared struct {
+	ServiceVersion string `json:"service_version,omitempty"`
+	PromptVersion  string `json:"prompt_version,omitempty"`
+	Model          string `json:"model,omitempty"`
+}
+
+// WithDeclared records the versions under test.
+func WithDeclared(d Declared) Option { return func(o *options) { o.declared = d } }
+
+// WithRule records the decision rule, set before the results are known: which change counts as better.
+func WithRule(rule string) Option { return func(o *options) { o.rule = rule } }
 
 // WithMaxConcurrency runs up to n records at the same time (default 1).
 func WithMaxConcurrency(n int) Option { return func(o *options) { o.concurrency = n } }

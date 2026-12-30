@@ -1,7 +1,7 @@
 // Package expctx is the private link between the SDK and its experiment runner (package experiments).
 //
-// The runner puts the experiment ID and the sample's item key into the context with With; WithExperimentMark in the SDK
-// adds the execution number with WithExec. The SDK's span processor reads them with From at span start and writes
+// The runner puts the experiment ID and the sample's item key into the context with With. WithExec adds the execution
+// number: for WithExperimentMark in the SDK, and for the task of an experiment on a running service. The SDK's span processor reads them with From at span start and writes
 // flashcat.experiment.id, flashcat.dataset.item_id and flashcat.experiment.exec on the span (contract §11.1).
 // The package also lets the runner reach the process's SDK handle without a public API.
 package expctx
@@ -23,8 +23,8 @@ type marks struct {
 	exec         string
 }
 
-// With returns a context carrying the experiment marks of a run inside the runner's process, which has no execution
-// number. An empty itemKey marks spans with the experiment ID only.
+// With returns a context carrying the marks of an experiment without an execution number: the runner's own spans, and
+// in-process runs, which are found by trace ID. An empty itemKey marks spans with the experiment ID only.
 func With(ctx context.Context, experimentID, itemKey string) context.Context {
 	return WithExec(ctx, experimentID, itemKey, "")
 }

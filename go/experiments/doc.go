@@ -32,6 +32,23 @@
 // FLASHCAT_ENVIRONMENT for experiments. The experiment span always records the sample input and the task output (masked
 // like content); spans inside the task follow FLASHCAT_CAPTURE_CONTENT.
 //
+// # The application is a running service
+//
+// With WithMode(ModeLocal) or WithMode(ModeRemote) the task calls the application over the network and hands it the
+// record's marks, which the service writes on its spans (contract §11.8). The platform then finds the record's runs by the
+// marks:
+//
+//	task := func(ctx context.Context, input any, config map[string]any) (any, error) {
+//		req, err := http.NewRequestWithContext(ctx, http.MethodPost, serviceURL, body(input))
+//		if err != nil {
+//			return nil, err
+//		}
+//		experiments.InjectHeaders(ctx, req.Header)
+//		return answer(http.DefaultClient.Do(req))
+//	}
+//
+// MarkFromContext gives the marks themselves, for a service that does not take them from the request headers.
+//
 // # Evaluators
 //
 // Local evaluators (NewEvaluator) run in the process after the experiment span ends. Platform evaluators

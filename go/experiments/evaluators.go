@@ -36,6 +36,7 @@ type Evaluator struct {
 	name   string
 	fn     EvaluatorFunc
 	remote bool
+	spec   EvaluatorSpec
 	err    error
 }
 
@@ -47,6 +48,38 @@ func NewEvaluator(name string, fn EvaluatorFunc) Evaluator {
 		err = fmt.Errorf("experiments: evaluator %q has no function", name)
 	}
 	return Evaluator{name: n, fn: fn, err: err}
+}
+
+// EvaluatorSpec declares what a local evaluator's results mean, so the platform can tell better from worse when it compares
+// two experiments (contract §11.5). Every field may be left out. It does not change how return values are read.
+type EvaluatorSpec struct {
+	DataType string `json:"data_type,omitempty"` // "boolean", "numeric" or "categorical".
+	// HigherIsBetter is the direction of a numeric result. nil leaves it to the platform: the score definition of the same
+	// name, else true.
+	HigherIsBetter *bool   `json:"higher_is_better,omitempty"`
+	Labels         []Label `json:"labels,omitempty"`      // The labels of a categorical result, from worst to best.
+	MinDelta       float64 `json:"min_delta,omitempty"`   // Differences up to this size count as no change.
+	Revision       string  `json:"revision,omitempty"`    // Version of the scoring criteria; different ones are not comparable.
+	JudgeModel     string  `json:"judge_model,omitempty"` // The model that judges, when one does.
+}
+
+// Label is one label of a categorical evaluator. Pass says whether it counts as passing; nil leaves that open.
+type Label struct {
+	Key  string `json:"key"`
+	Pass *bool  `json:"pass,omitempty"`
+}
+
+// Bool returns a pointer to b, for EvaluatorSpec.HigherIsBetter and Label.Pass.
+func Bool(b bool) *bool { return &b }
+
+// WithSpec returns the local evaluator with its results declared. The platform keeps a platform evaluator's own type, so
+// New returns an error for one with a spec.
+func (e Evaluator) WithSpec(spec EvaluatorSpec) Evaluator {
+	if e.remote && e.err == nil {
+		e.err = fmt.Errorf("experiments: WithSpec is for local evaluators, %q is a platform evaluator", e.name)
+	}
+	e.spec = spec
+	return e
 }
 
 // RemoteEvaluator references a platform evaluator by its name in the application's business group. The platform runs

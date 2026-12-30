@@ -15,10 +15,10 @@ Requires Go ≥ 1.25.0. Both the core and instrumentation modules depend on OTel
 ## Installation
 
 ```bash
-go get github.com/flashcatcloud/flashcat-genai-otel/go@v0.4.0
-go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/openai@v0.4.0   # if you use openai-go
-go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/eino@v0.4.0     # if you use Eino
-go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/mcp@v0.4.0      # if you use the MCP Go SDK
+go get github.com/flashcatcloud/flashcat-genai-otel/go@v0.5.0
+go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/openai@v0.5.0   # if you use openai-go
+go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/eino@v0.5.0     # if you use Eino
+go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/mcp@v0.5.0      # if you use the MCP Go SDK
 ```
 
 ```bash
@@ -162,7 +162,7 @@ If Eino's model component uses openai-go with the middleware above, one call pro
 ## MCP server (github.com/modelcontextprotocol/go-sdk)
 
 ```bash
-go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/mcp@v0.4.0
+go get github.com/flashcatcloud/flashcat-genai-otel/go/instrumentation/mcp@v0.5.0
 ```
 
 ```go
@@ -312,9 +312,10 @@ for _, r := range results.Rows {
 ```
 
 - **`Run` options**: `WithMaxConcurrency` goroutines (default 1), `WithRuns` repetitions per sample (1 to 20), `WithAbortOnError(true)` stops at the first task error and finishes the experiment as failed (default: record the error and go on), `WithSampleSize` runs only the first N samples for a trial run (0 runs all), `WithWaitTimeout` is how long to wait at the end for deferred platform evaluators (default 120 seconds, 0 does not wait).
-- **Each record is its own trace**, rooted at an experiment span started from `context.Background()`, so the caller's span and session do not leak in. Spans the application creates from the `ctx` the task receives (model calls, tools) are part of it and carry `flashcat.experiment.id` and `flashcat.dataset.item_id`, which keep them out of production views, metrics and online evaluation. **Pass `ctx` down**: a part of the application that starts spans from another context is not part of the run and counts as production traffic, which is also why a non-production `FLASHCAT_ENVIRONMENT` is recommended. Services the task calls are not marked either; for an experiment on a running service, see [Experiments on a running service](#experiments-on-a-running-service). The experiment span always records the sample input and the task output (masked like content); spans inside the task follow `FLASHCAT_CAPTURE_CONTENT`, so set it to `span` to see every step.
+- **Each record is its own trace**, rooted at an experiment span started from `context.Background()`, so the caller's span and session do not leak in. Spans the application creates from the `ctx` the task receives (model calls, tools) are part of it and carry `flashcat.experiment.id` and `flashcat.dataset.item_id`, which keep them out of production views, metrics and online evaluation. **Pass `ctx` down**: a part of the application that starts spans from another context is not part of the run and counts as production traffic, which is also why a non-production `FLASHCAT_ENVIRONMENT` is recommended. Services the task calls are not marked either; when the application is such a service, see [Run it with the runner](#run-it-with-the-runner). The experiment span always records the sample input and the task output (masked like content); spans inside the task follow `FLASHCAT_CAPTURE_CONTENT`, so set it to `span` to see every step.
 - **Tools really run.** Point tools that write (orders, refunds, messages) at a test environment or replace them.
 - **Evaluators.** Local evaluators run in your process after the experiment span ends: `true` / `false` is pass / fail, a number is a score, a string is a label, and a `map[string]any` or `experiments.EvaluationResult` can combine `value` or `label` with `assessment` (`pass` / `fail`) and `explanation`; a returned error, a panic, `nil` or other types are recorded as evaluator errors. Names are normalized to lower case with `_`. `experiments.RemoteEvaluator("name")` uses a platform evaluator of the application's business group. One that reads only the input and output (and the sample's expected output) is evaluated right away. One that reads the run's steps (tool calls, retrieved context) is **deferred**: the platform evaluates it once the run is stored, and `Run` waits for those results at the end, up to `WithWaitTimeout`. Results still missing then are `Status == "pending"` with `StatusReason == "wait_timeout"` (not evaluated in time, not a failure; `results.Unevaluated` counts them and `results.WaitSeconds` is how long the run waited); the platform keeps evaluating them and the experiment page fills them in. Summary evaluators get all rows once at the end, after the deferred results. Evaluators are skipped for records whose task failed.
+- **Evaluator declarations** (since 0.5.0). Say what a local evaluator's results mean, so the platform can tell better from worse when it compares two experiments: `experiments.NewEvaluator("steps", countSteps).WithSpec(experiments.EvaluatorSpec{DataType: "numeric", HigherIsBetter: experiments.Bool(false), MinDelta: 1})`, where differences up to `MinDelta` count as no change, or `DataType: "categorical"` with the `Labels` from worst to best. `Revision` is the version of your scoring criteria and `JudgeModel` the model that judges. All are optional, and return values are read as before.
 - **Results.** `results.Rows` has, per record, `ItemKey`, `RunIndex`, `TraceID`, `SpanID`, `Input`, `Output`, `ExpectedOutput`, `Evaluations` (name to `EvaluationResult`), `Error` and `DurationMs`; `results.Summary` is the platform's summary at finish. A summary with pass rates is printed to stderr. Decide the exit code in CI yourself.
 - **Errors.** A missing platform address or token, a disabled SDK and platform refusals (unknown or unsupported evaluator, no permission) return an `*experiments.Error` with `Code`, `Message` and `Hint` before the first record runs. Rate limits and transient platform errors are retried. If the runner fails or `ctx` is cancelled after the experiment was created, the experiment is finished as failed.
 
@@ -358,7 +359,49 @@ _ = flashcatgenai.Agent(ctx, "kefu", answer)
 
 `WithExperimentMark` keeps the current span and session in `ctx`. With an invalid argument it returns `ctx` unchanged and logs a warning. In both ways, code that starts spans from another context is not marked.
 
-See §11.8 of the contract for the exact rules.
+#### Run it with the runner
+
+Since 0.5.0, the runner can drive such an experiment: pass `WithMode`, and let the task call the service with `experiments.InjectHeaders`.
+
+```go
+task := func(ctx context.Context, input any, config map[string]any) (any, error) {
+	body, _ := json.Marshal(input)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:8080/ask", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	experiments.InjectHeaders(ctx, req.Header)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err // a returned error marks the record as failed
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("the service answered %s", resp.Status)
+	}
+	var out struct{ Answer string }
+	err = json.NewDecoder(resp.Body).Decode(&out)
+	return out.Answer, err
+}
+rootCause := experiments.NewEvaluator("root_cause", judge). // returns "wrong", "partial" or "correct"
+	WithSpec(experiments.EvaluatorSpec{DataType: "categorical", Revision: "r1", Labels: []experiments.Label{
+		{Key: "wrong", Pass: experiments.Bool(false)}, {Key: "partial", Pass: experiments.Bool(false)}, {Key: "correct", Pass: experiments.Bool(true)}}})
+
+ds, err := experiments.PullDataset(ctx, "order-regression", experiments.WithApp("order-ops-agent"))
+exp, err := experiments.New("prompt-v2", task, ds, experiments.WithEvaluators(rootCause),
+	experiments.WithMode(experiments.ModeLocal), experiments.WithBatch("1230-prompt-v2"),
+	experiments.WithDeclared(experiments.Declared{PromptVersion: "triage@v2"}))
+results, err := exp.Run(ctx, experiments.WithMaxConcurrency(4))
+```
+
+- **`WithMode`** says where the application runs: `ModeInproc` in the task itself (the default), `ModeLocal` as a service started for the experiment, `ModeRemote` as a service that is already online. With the last two the platform finds a record's runs by the marks instead of the experiment span's trace.
+- **`InjectHeaders(ctx, header)`** sets the `baggage` header above, keeping other baggage already in `header`, and a `traceparent` that puts the service's spans under the experiment span. Use it only for the service under test, never for a model provider.
+- **A service that does not take the marks from the headers**, such as a chat session: `m, ok := experiments.MarkFromContext(ctx)` has `m.ExperimentID`, `m.ItemKey`, `m.Exec` and `m.RunIndex`. Put the first three in the request that creates the session and call `flashcatgenai.WithExperimentMark` in the service.
+- Both need the `ctx` the task receives, or one derived from it. With any other context, such as an evaluator's, `InjectHeaders` does nothing and `MarkFromContext` reports `false`.
+- **Settings that are only recorded**, in every mode: `WithBatch` names the experiments you run together, `WithBaseline(true)` marks the one the others are compared with, `WithDeclared` has the versions under test (`ServiceVersion`, `PromptVersion`, `Model`), which the platform checks against the runs, and `WithRule` is your decision rule.
+- **Environment.** `FLASHCAT_ENVIRONMENT` of the program is recorded as the experiment's environment, so set it to the service's. The service's content follows its own `FLASHCAT_CAPTURE_CONTENT`. Try one sample first (`WithSampleSize(1)`) and check on the experiment page that the service's spans are there.
+
+See §11.8 and §11.9 of the contract for the exact rules.
 
 ## Using an existing OTel setup
 

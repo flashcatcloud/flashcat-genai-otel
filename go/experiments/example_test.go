@@ -1,9 +1,12 @@
 package experiments_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"reflect"
 	"time"
 
@@ -54,6 +57,56 @@ func Example() {
 		}
 	}
 	fmt.Printf("waited %.1fs for deferred evaluators, %d not evaluated in time\n", results.WaitSeconds, results.Unevaluated)
+}
+
+// The application is a running service: the task calls it with the record's marks in the request headers, and the service
+// writes them on its spans (FLASHCAT_ACCEPT_EXPERIMENT and flashcatgenai.HTTPMiddleware).
+func ExampleInjectHeaders() {
+	ctx := context.Background()
+	ds, err := experiments.PullDataset(ctx, "order-regression", experiments.WithApp("order-ops-agent"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	task := func(ctx context.Context, input any, config map[string]any) (any, error) {
+		body, err := json.Marshal(input)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:8080/ask", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		experiments.InjectHeaders(ctx, req.Header)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("the service answered %s", resp.Status)
+		}
+		var out struct {
+			Answer string `json:"answer"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&out)
+		return out.Answer, err
+	}
+	judge := experiments.NewEvaluator("root_cause", func(ctx context.Context, input, output, expected any) (any, error) {
+		return "correct", nil // one of the labels below
+	}).WithSpec(experiments.EvaluatorSpec{DataType: "categorical", Revision: "r1", Labels: []experiments.Label{
+		{Key: "wrong", Pass: experiments.Bool(false)}, {Key: "partial", Pass: experiments.Bool(false)}, {Key: "correct", Pass: experiments.Bool(true)}}})
+
+	exp, err := experiments.New("prompt-v2", task, ds, experiments.WithEvaluators(judge),
+		experiments.WithMode(experiments.ModeLocal), experiments.WithBatch("1230-prompt-v2"),
+		experiments.WithDeclared(experiments.Declared{PromptVersion: "triage@v2"}))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := exp.Run(ctx, experiments.WithMaxConcurrency(4)); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(exp.URL())
 }
 
 // Create datasets from local records or a CSV file.
