@@ -497,7 +497,7 @@ func TestDiagnosticsShape(t *testing.T) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	want := "content,enabled,endpoint,environment,export,instrumentations,notes,problems,provider,sdk,semantics,service_name"
+	want := "accept_experiment,content,enabled,endpoint,environment,export,instrumentations,notes,problems,provider,sdk,semantics,service_name"
 	if strings.Join(keys, ",") != want {
 		t.Fatalf("keys = %s", strings.Join(keys, ","))
 	}
