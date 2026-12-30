@@ -30,7 +30,18 @@ from opentelemetry.util.genai.types import (
     TextPart,
 )
 
-from ._processors import CONV_KEY, EXPERIMENT_KEY, ITEM_KEY, TAGS_KEY, TRUNCATED_ATTR, USER_KEY
+from ._processors import (
+    CONV_KEY,
+    EXEC_KEY,
+    EXPERIMENT_KEY,
+    ITEM_KEY,
+    TAGS_KEY,
+    TRUNCATED_ATTR,
+    USER_KEY,
+    valid_exec,
+    valid_experiment_id,
+    valid_item_key,
+)
 
 logger = logging.getLogger("flashcat.genai")
 F = TypeVar("F", bound=Callable[..., Any])
@@ -712,12 +723,59 @@ def session(
         otel_context.detach(token)
 
 
+# experiment_mark() arguments: how to check them and what the warning says.
+_MARK_ARGUMENTS: dict[str, tuple[Callable[[object], bool], str]] = {
+    "experiment_id": (valid_experiment_id, "必须是平台的实验 ID（十进制正整数）"),
+    "item_key": (valid_item_key, "必须是样例的 item_key（最长 64 个字母、数字、下划线或短横线）"),
+    "exec": (valid_exec, '必须是字符串 <run_index>.<attempt>（两个 1 到 9999 的整数，例如 "2.1"）'),
+}
+_mark_warned: set[str] = set()
+
+
+def _valid_marks(**marks: object) -> bool:
+    ok = True
+    for name, value in marks.items():
+        valid, rule = _MARK_ARGUMENTS[name]
+        if valid(value):
+            continue
+        ok = False
+        if name not in _mark_warned:
+            _mark_warned.add(name)  # Once per argument: a service may pass bad marks on every message.
+            logger.warning("flashcat-genai-otel: experiment_mark() 的 %s %s，收到 %.80r；不写实验标记", name, rule, value)
+    return ok
+
+
+@contextlib.contextmanager
+def experiment_mark(experiment_id: str | int, item_key: str, exec: str) -> Iterator[None]:  # noqa: A002
+    """Mark every span started inside as part of one experiment record (contract §11.8).
+
+    For services that get the marks in their own way, such as a field of a chat message or a queue job. The marks are
+    the experiment ID, the sample's item_key and the execution number "<run_index>.<attempt>", for example "2.1".
+    The call is explicit, so FLASHCAT_ACCEPT_EXPERIMENT does not apply. It takes precedence over marks around it and in baggage.
+    It never raises: with an invalid argument it changes nothing and logs one warning per argument name.
+    """
+    if isinstance(experiment_id, int) and not isinstance(experiment_id, bool):
+        experiment_id = str(experiment_id)
+    if not _valid_marks(experiment_id=experiment_id, item_key=item_key, exec=exec):
+        yield
+        return
+    ctx = otel_context.set_value(EXPERIMENT_KEY, experiment_id)
+    ctx = otel_context.set_value(ITEM_KEY, item_key, ctx)
+    ctx = otel_context.set_value(EXEC_KEY, exec, ctx)
+    token = otel_context.attach(ctx)
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
+
+
 @contextlib.contextmanager
 def experiment_scope(experiment_id: str, item_key: str) -> Iterator[None]:
     """Private, for flashcat.genai.experiments: attach an empty context that carries only the experiment marks.
 
     Starting from an empty context makes the next span a new trace root, outside any span or session() around the caller.
-    ContextEnricher writes the marks on every span started inside (contract §11).
+    ContextEnricher writes the marks on every span started inside (contract §11.1). Without an execution number, these runs
+    are found by trace ID.
     """
     ctx = otel_context.set_value(EXPERIMENT_KEY, str(experiment_id), otel_context.Context())
     ctx = otel_context.set_value(ITEM_KEY, str(item_key), ctx)

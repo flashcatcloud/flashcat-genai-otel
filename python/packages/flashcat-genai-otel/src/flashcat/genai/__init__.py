@@ -25,9 +25,10 @@ from . import _config, _loader, _propagation, _providers, _scores, _semantics
 from ._config import ConfigError, UPSTREAM_CONTENT_ENUM
 from ._export import ExportStats
 from ._lifecycle import run_bounded
+from ._middleware import ASGIMiddleware, WSGIMiddleware
 from ._processors import NESTED_INFERENCE_PROBLEM, ContextEnricher, MaskingConfig
 from ._scores import score
-from ._semantics import agent, annotate, embedding, llm, retrieval, session, tool, trace, workflow
+from ._semantics import agent, annotate, embedding, experiment_mark, llm, retrieval, session, tool, trace, workflow
 from .version import __version__
 
 __all__ = [
@@ -43,6 +44,9 @@ __all__ = [
     "retrieval",
     "annotate",
     "session",
+    "experiment_mark",
+    "WSGIMiddleware",
+    "ASGIMiddleware",
     "trace",
     "score",
     "MaskingConfig",
@@ -109,6 +113,7 @@ def init(
             "vcs_revision": s.vcs_revision,
             "code_location": s.code_location and not s.disabled,
             "propagate_traceparent": {"enabled": False, "hooks": [], "pending": []},
+            "accept_experiment": s.accept_experiment and not s.disabled,
             "problems": list(s.problems),
             "notes": [],
         }
@@ -135,7 +140,7 @@ def init(
         _apply_content(s, diag)
 
         stats = ExportStats()
-        enricher = ContextEnricher()
+        enricher = ContextEnricher(accept_experiment=s.accept_experiment)
         masking = masking or MaskingConfig()
         _state.update(stats=stats, enricher=enricher, masking=masking)  # score() applies the same masking rules.
         try:

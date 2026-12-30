@@ -123,6 +123,21 @@ subpackage that the main package never imports. Since 0.6.0, platform evaluators
 evaluated by the platform after the run is stored, and `run()` waits for them up to `wait_timeout` (120 seconds by
 default). See the "Experiments" section of the repository's `python/README.md` and §11 of the contract.
 
+Since 0.7.0, a running service can take part in an experiment. Its caller sends the experiment ID, the sample's `item_key`
+and the execution number in the `baggage` request header, and the service writes them on every span of the request:
+
+```python
+# FLASHCAT_ACCEPT_EXPERIMENT=true in the environment
+app.add_middleware(genai.ASGIMiddleware)            # FastAPI, Starlette
+app.wsgi_app = genai.WSGIMiddleware(app.wsgi_app)   # Flask
+```
+
+`FLASHCAT_ACCEPT_EXPERIMENT` is off by default. With it on, anyone who can send the header can take their traffic out of
+production views and metrics. Who may do so is decided by the service's own authentication, so turn it on for internal
+entry points only. Services that get the marks in another way, such as a chat session, call
+`with genai.experiment_mark("12", "it_000000000001", "2.1"):` around the work; the switch does not apply. See "Experiments on
+a running service" in `python/README.md`.
+
 ## Versions, code location, truncation and model request headers
 
 | Setting | `init` argument | Environment variable | Compatible | Default |

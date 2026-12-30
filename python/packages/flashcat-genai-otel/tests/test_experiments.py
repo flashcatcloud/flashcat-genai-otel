@@ -389,6 +389,31 @@ print("RESULT:" + json.dumps({"spans": spans, "errors": [r.error for r in res.ro
         assert "flashcat.experiment.id" not in s["attrs"] and "flashcat.dataset.item_id" not in s["attrs"]
 
 
+def test_runner_spans_carry_no_execution_number(platform, collector):
+    """Records of the runner are found by trace ID, so their spans keep two marks, whatever marks surround the run and
+    with FLASHCAT_ACCEPT_EXPERIMENT on."""
+    run_py("""
+from flashcat import genai
+genai.init(service_name="order-ops-agent", metrics=False, instrumentations=[])
+from flashcat.genai import experiments as fx
+
+@genai.tool("lookup")
+def lookup(q):
+    return q
+
+exp = fx.experiment(name="no-exec", task=lambda inp, cfg: lookup(inp["question"]), dataset=fx.pull_dataset("order-regression"))
+with genai.experiment_mark("99", "it_caller", "3.1"):
+    exp.run()
+genai.flush()
+""", env_for(platform, collector, FLASHCAT_ACCEPT_EXPERIMENT="true"))
+    spans = collector.spans()
+    assert len(spans) == 6  # Three samples, each with an experiment span and a tool span.
+    for s in spans:
+        assert s["attrs"]["flashcat.experiment.id"] == "12"
+        assert s["attrs"]["flashcat.dataset.item_id"].startswith("it_00000000000")
+        assert "flashcat.experiment.exec" not in s["attrs"]
+
+
 # ---------------------------------------------------------------------------
 # Task errors: the record is marked as failed and the run goes on; raise_errors stops the run
 # ---------------------------------------------------------------------------

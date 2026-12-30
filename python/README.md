@@ -68,8 +68,9 @@ bad = [r for r in results.rows if r.evaluations["exact_match"].assessment == "fa
   (model calls, tools) is part of it and carries `flashcat.experiment.id` and `flashcat.dataset.item_id`, which keep it
   out of production views, metrics and online evaluation. The experiment span always records the sample input and the
   task output (masked like content); spans inside the task follow `FLASHCAT_CAPTURE_CONTENT`, so set it to `span` to see
-  every step. Marks stay in the process: threads your application starts without passing the context, or services the
-  task calls, are not marked, which is why a non-production `FLASHCAT_ENVIRONMENT` is recommended.
+  every step. The runner's marks stay in the process: threads your application starts without passing the context, or
+  services the task calls, are not marked, which is why a non-production `FLASHCAT_ENVIRONMENT` is recommended. For an
+  experiment on a running service, see [Experiments on a running service](#experiments-on-a-running-service).
 - **Tools really run.** Point tools that write (orders, refunds, messages) at a test environment or replace them.
 - **Evaluators.** Local evaluators run in your process: `True` / `False` is pass / fail, a number is a score, a string
   is a label, and a dict or `fx.EvaluationResult` can combine `value` or `label` with `assessment` (`pass` / `fail`) and
@@ -92,3 +93,58 @@ bad = [r for r in results.rows if r.evaluations["exact_match"].assessment == "fa
   errors are retried.
 
 See §11 of the contract for the span attributes and the platform API.
+
+### Experiments on a running service
+
+Since 0.7.0, a service that is already running, online or started locally, can take part in an experiment. Whoever drives
+the experiment sends three marks with each call: the experiment ID, the sample's `item_key` and the execution number
+`<run_index>.<attempt>` (which repetition, and which attempt at it). The service writes them on every span of that call, so
+the platform can find the run and keep it out of production views, metrics and online evaluation.
+
+**Marks in the request headers.** The caller sends them as W3C baggage:
+
+```
+baggage: flashcat.experiment.id=12,flashcat.dataset.item_id=it_000000000001,flashcat.experiment.exec=2.1
+```
+
+Turn on `FLASHCAT_ACCEPT_EXPERIMENT` in the service and add the middleware:
+
+```bash
+export FLASHCAT_ACCEPT_EXPERIMENT=true
+```
+
+```python
+from flashcat import genai
+
+genai.init()
+app.add_middleware(genai.ASGIMiddleware)            # FastAPI, Starlette. Django ASGI: application = genai.ASGIMiddleware(application)
+app.wsgi_app = genai.WSGIMiddleware(app.wsgi_app)   # Flask. Django WSGI: application = genai.WSGIMiddleware(application)
+```
+
+- **The switch is off by default**, and baggage is not read while it is off. With it on, anyone who can send the header can
+  mark their traffic as an experiment, and that traffic disappears from production views and metrics. Who may send marks
+  is decided by the service's own authentication: **turn it on for internal entry points only**. If the same process also
+  serves the public, drop the `baggage` header at the public gateway, or leave the switch off and use `experiment_mark()`
+  after your own check. `genai.diagnostics()["accept_experiment"]` shows whether it is on.
+- The middleware only puts the caller's `traceparent` and `baggage` into the request's context, with the global propagator.
+  An application with an OpenTelemetry HTTP server instrumentation already has that and needs only the switch.
+- With the middleware, spans of the request join the caller's trace, and the caller's sampling decision applies: a request
+  whose `traceparent` is not sampled records no spans.
+- The accepted baggage stays in the request's context, so OpenTelemetry HTTP client instrumentations, and SDKs that inject
+  headers themselves, forward it to the services the request calls. The SDK's own `traceparent` header on model requests
+  never carries baggage.
+
+**Marks from somewhere else.** A chat session, a queue job or any other service that gets the marks in its own way enters
+them in code. The switch does not apply:
+
+```python
+m = message.get("experiment")                       # your own field, for example {"id": "12", "item_key": "it_000000000001", "exec": "2.1"}
+mark = genai.experiment_mark(m["id"], m["item_key"], m["exec"]) if m else contextlib.nullcontext()
+with mark:
+    answer(message["text"])
+```
+
+`experiment_mark()` keeps the current span and `session()`. It never raises: with an invalid argument it writes no marks and
+logs a warning. Threads that do not get the context, in both ways, are not marked.
+
+See §11.8 of the contract for the exact rules.

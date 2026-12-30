@@ -64,6 +64,7 @@ class Settings:
     vcs_revision: str | None = None
     code_location: bool = True
     propagate_traceparent: bool = True
+    accept_experiment: bool = False  # Environment only (contract §11.8).
     logs_endpoint: str | None = None  # Used only by score() (contract §10).
 
 
@@ -282,5 +283,6 @@ def resolve(
         vcs_revision=revision,
         code_location=code_loc,
         propagate_traceparent=propagate,
+        accept_experiment=env_switch("FLASHCAT_ACCEPT_EXPERIMENT", False, problems),
         logs_endpoint=logs_ep,
     )
