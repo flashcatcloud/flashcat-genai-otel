@@ -50,6 +50,7 @@ OUTPUT_ATTR = "gen_ai.output.messages"
 MAX_RUNS = 20
 MAX_CONFIG_BYTES = 16 * 1024
 RECORD_BATCH = 20  # Records per record/add call; the platform accepts up to record_batch_max (default 100).
+MAX_BODY_BYTES = 512 * 1024  # Per record/add call: proxies in front of the platform often stop at 1 MB (nginx's default).
 REPORT_INTERVAL_S = 2.0  # Report what is pending at least this often, so the experiment page shows progress.
 FLUSH_TIMEOUT_S = 10.0
 # Deferred platform evaluators (contract §11.7): after the last record the runner polls experiment/eval/list.
@@ -228,10 +229,21 @@ class _Reporter:
         if len(self._pending) >= self._batch or time.monotonic() - self._last >= REPORT_INTERVAL_S:
             self.flush()
 
+    def _next_batch(self) -> list[dict]:
+        """Take the records of the next call: as many as the batch size and MAX_BODY_BYTES allow, and always at least one."""
+        size, n = 64, 0  # 64 bytes for the rest of the body.
+        for record in self._pending[:self._batch]:
+            size += len(json.dumps(record, ensure_ascii=False, default=str).encode("utf-8", "replace")) + 2
+            if n and size > MAX_BODY_BYTES:
+                break
+            n += 1
+        chunk = self._pending[:n]
+        del self._pending[:n]
+        return chunk
+
     def flush(self) -> None:
         while self._pending:
-            chunk = self._pending[:self._batch]
-            del self._pending[:self._batch]
+            chunk = self._next_batch()
             try:
                 dat = self._client.call("experiment/record/add", {"experiment_id": self._id, "records": chunk}) or {}
             except ExperimentError as e:

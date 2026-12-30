@@ -918,6 +918,33 @@ def test_record_batches_split_on_batch_too_large(platform, no_proxy, monkeypatch
     assert [len(b["records"]) for b in platform.bodies("experiment/record/add")] == [4, 2, 2]
 
 
+def test_record_batches_split_on_body_size(platform, no_proxy, monkeypatch):
+    from flashcat.genai.experiments import _runner
+    from flashcat.genai.experiments._client import Client
+
+    monkeypatch.setattr(_runner, "REPORT_INTERVAL_S", 1e9)
+
+    def report(n, by_mark, output):
+        platform.requests.clear()
+        rep = _runner._Reporter(Client(platform.url, TOKEN, sleep=lambda s: None), 12, [], by_mark)
+        for i in range(n):
+            rep.add(_runner.Row(item_key=f"it_{i:012x}", run_index=1, trace_id=f"{i + 1:032x}", span_id=f"{i + 1:016x}", input={},
+                                output=output, expected_output=None))
+        rep.flush()
+        bodies = platform.bodies("experiment/record/add")
+        assert rep.failed == 0 and [r["item_key"] for b in bodies for r in b["records"]] == [f"it_{i:012x}" for i in range(n)]
+        return [len(b["records"]) for b in bodies], max(len(json.dumps(b, ensure_ascii=False).encode()) for b in bodies)
+
+    long = "\u4e2d" * 40000  # Reported as 32768 characters, about 96 KiB.
+    sizes, largest = report(12, True, long)
+    assert sizes == [5, 5, 2] and largest <= _runner.MAX_BODY_BYTES == 512 * 1024
+    assert report(20, True, "short")[0] == [20]
+    assert report(20, False, long)[0] == [20]  # In-process records have no output.
+    monkeypatch.setattr(_runner, "MAX_BODY_BYTES", 1000)
+    sizes, largest = report(3, True, long)
+    assert sizes == [1, 1, 1] and largest > 1000  # A record over the limit still goes out, alone.
+
+
 def test_evaluate_waits_longer_than_the_platform_timeout_limit():
     from flashcat.genai.experiments import _runner, RemoteEvaluator
 
