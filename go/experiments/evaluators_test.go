@@ -3,7 +3,9 @@ package experiments
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -184,6 +186,59 @@ func TestRecordBatchesSplitOnBatchTooLarge(t *testing.T) {
 	}
 	if len(sizes) != 3 || sizes[0] != 4 || sizes[1] != 2 || sizes[2] != 2 {
 		t.Fatalf("halved sizes %v", sizes)
+	}
+}
+
+func TestRecordBatchesSplitOnBodySize(t *testing.T) {
+	clearEnv(t)
+	fast(t)
+	captureOutput(t)
+	fp := newFakePlatform(t)
+	c := testClient(t, fp)
+	prev := maxBodyBytes
+	t.Cleanup(func() { maxBodyBytes = prev })
+	// report sends n records and returns how many went out in each batch and the size of the largest body.
+	report := func(n int, byMark bool, output string) (sizes []int, largest int) {
+		t.Helper()
+		fp.clearRequests()
+		rep := newReporter(c, 12, nil, func(string, string) {})
+		rep.byMark = byMark
+		for i := range n {
+			rep.add(context.Background(), Row{ItemKey: fmt.Sprintf("it_%012x", i), RunIndex: 1, TraceID: strings.Repeat("1", 32),
+				SpanID: strings.Repeat("1", 16), Output: output})
+		}
+		rep.flush(context.Background())
+		sent := 0
+		for _, b := range fp.bodies("experiment/record/add") {
+			recs := b["records"].([]any)
+			sizes = append(sizes, len(recs))
+			for _, r := range recs {
+				if r.(map[string]any)["item_key"] != fmt.Sprintf("it_%012x", sent) {
+					t.Fatalf("record %d: %v", sent, r.(map[string]any)["item_key"])
+				}
+				sent++
+			}
+			raw, _ := marshalJSON(b)
+			largest = max(largest, len(raw))
+		}
+		if sent != n || rep.failed != 0 {
+			t.Fatalf("sent %d of %d, failed %d", sent, n, rep.failed)
+		}
+		return sizes, largest
+	}
+	long := strings.Repeat("中", 40000) // Reported as 32768 characters, about 96 KiB.
+	if sizes, largest := report(12, true, long); !slices.Equal(sizes, []int{5, 5, 2}) || largest > 512*1024 {
+		t.Fatalf("long outputs: %v, largest body %d", sizes, largest)
+	}
+	if sizes, _ := report(20, true, "short"); !slices.Equal(sizes, []int{20}) {
+		t.Fatalf("short outputs: %v", sizes)
+	}
+	if sizes, _ := report(20, false, long); !slices.Equal(sizes, []int{20}) { // In-process records have no output.
+		t.Fatalf("in-process records: %v", sizes)
+	}
+	maxBodyBytes = 1000
+	if sizes, largest := report(3, true, long); !slices.Equal(sizes, []int{1, 1, 1}) || largest <= 1000 { // Still sent, alone.
+		t.Fatalf("records over the limit: %v, largest body %d", sizes, largest)
 	}
 }
 

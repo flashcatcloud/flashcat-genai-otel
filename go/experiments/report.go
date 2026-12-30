@@ -8,10 +8,12 @@ import (
 	"time"
 )
 
-// Records per record/add call (the platform accepts up to its record_batch_max setting, 100 by default) and the
-// longest a finished record waits before it is sent, so the experiment page shows progress. Variables for tests.
+// Records per record/add call (the platform accepts up to its record_batch_max setting, 100 by default), the size of its
+// body (proxies in front of the platform often stop at 1 MB, nginx's default) and the longest a finished record waits
+// before it is sent, so the experiment page shows progress. Variables for tests.
 var (
 	recordBatch    = 20
+	maxBodyBytes   = 512 * 1024
 	reportInterval = 2 * time.Second
 )
 
@@ -88,11 +90,24 @@ func (rp *reporter) add(ctx context.Context, row Row) {
 	}
 }
 
+// nextBatch takes the records of the next call: as many as the batch size and maxBodyBytes allow, and always at least one.
+func (rp *reporter) nextBatch() []recordIn {
+	size, n := 64, 0 // 64 bytes for the rest of the body.
+	for _, rec := range rp.pending[:min(rp.batch, len(rp.pending))] {
+		b, _ := marshalJSON(rec)
+		if size += len(b) + 1; n > 0 && size > maxBodyBytes {
+			break
+		}
+		n++
+	}
+	chunk := append([]recordIn(nil), rp.pending[:n]...)
+	rp.pending = rp.pending[n:]
+	return chunk
+}
+
 func (rp *reporter) flush(ctx context.Context) {
 	for len(rp.pending) > 0 {
-		n := min(rp.batch, len(rp.pending))
-		chunk := append([]recordIn(nil), rp.pending[:n]...)
-		rp.pending = rp.pending[n:]
+		chunk := rp.nextBatch()
 		var dat struct {
 			Rejected       []map[string]any `json:"rejected"`
 			ScoresRejected []map[string]any `json:"scores_rejected"`
