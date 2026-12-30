@@ -41,6 +41,8 @@ class FakePlatform:
         self.eval_list_calls = 0
         self.on_eval_list = None  # Called with (platform, n) before the n-th eval/list answer.
         self.eval_list_status = 0  # Non-zero: eval/list answers with this HTTP status.
+        self.skipped = 0  # Samples of the version that dataset/pull leaves out, such as expired ones.
+        self.max_output = 262144  # max_item_bytes: record/add rejects a longer output.
 
     def finish_tasks(self, status: str, *ids: int) -> None:
         for t in self.tasks:
@@ -70,7 +72,7 @@ class FakePlatform:
             start = (body["page"] - 1) * limit
             return 200, {"dat": {"dataset": {"id": 9 if body["name"] in self.created else 3, "app": body["app"],
                                              "name": body["name"], "unit": "run", "version": version,
-                                             "items": len(items), "description": "d"},
+                                             "items": len(items) + self.skipped, "description": "d"},
                                  "items": items[start:start + limit], "total": len(items),
                                  "has_more": start + limit < len(items)}, "err": ""}
         if path == "dataset/create":
@@ -92,12 +94,16 @@ class FakePlatform:
                                            "assessment": "pass", "explanation": "on topic", "status": "ok",
                                            "status_reason": "", "score_id": "s1"}}, "err": ""}
         if path == "experiment/record/add":
-            for r in body["records"]:
+            rejected = []
+            for i, r in enumerate(body["records"]):
+                if len(json.dumps(r.get("output"), ensure_ascii=False).encode()) > self.max_output:
+                    rejected.append({"index": i, "code": "output_too_large", "message": f"at most {self.max_output} bytes"})
+                    continue
                 if r["status"] == "ok":
                     for n in sorted(self.deferred):
                         self.tasks.append({"id": len(self.tasks) + 1, "item_key": r["item_key"], "run_index": r["run_index"],
                                            "evaluator": n, "status": "pending"})
-            return 200, {"dat": {"accepted": len(body["records"]), "duplicates": 0, "rejected": [],
+            return 200, {"dat": {"accepted": len(body["records"]) - len(rejected), "duplicates": 0, "rejected": rejected,
                                  "scores_accepted": sum(len(r["evaluations"]) for r in body["records"]),
                                  "scores_rejected": []}, "err": ""}
         if path == "experiment/eval/list":
@@ -1121,8 +1127,9 @@ def test_what_each_mode_reports(platform, collector, mode):
     assert len(records) == 6 and len(evaluates) == 4
     for r in records:
         if by_mark:
-            assert set(r) == TRACE_RECORD - {"trace_id", "span_id"} | {"attempt", "link"}
+            assert set(r) == TRACE_RECORD - {"trace_id", "span_id"} | {"attempt", "link", "output"}
             assert (r["attempt"], r["link"]) == (1, "mark")
+            assert r["output"] == {"it_000000000001": "a1", "it_000000000002": "a2", "it_000000000003": None}[r["item_key"]]
         else:
             assert set(r) == TRACE_RECORD
     for b in evaluates:
@@ -1284,3 +1291,92 @@ def test_mode_and_declaration_validation():
     for name in ("", None, 3):
         with pytest.raises(ValueError, match="non-empty name"):
             fx.evaluator(name)
+
+
+def test_reported_output_is_what_the_span_records(platform, collector):
+    """The output of a record goes through the span's serialization, truncation and masking."""
+    run_py("""
+from flashcat import genai
+genai.init(service_name="order-ops-agent", metrics=False, instrumentations=[],
+           masking=genai.MaskingConfig(extra_patterns=[("order", r"ORD-[0-9]+", "[ORDER]")]))
+from flashcat.genai import experiments as fx
+outputs = {"q1": {"answer": "mail a@b.com about ORD-17", "steps": 3}, "q2": "\u4e2d" * 40000, "q3": "call 13800138000"}
+fx.experiment("outputs", lambda i, c: outputs[i["question"]], fx.pull_dataset("order-regression"), mode="remote").run()
+genai.flush()
+""", env_for(platform, collector))
+    got = {r["item_key"][-1]: r["output"] for r in platform.bodies("experiment/record/add")[0]["records"]}
+    assert got == {"1": {"answer": "mail [REDACTED:email] about [ORDER]", "steps": 3}, "2": "\u4e2d" * 32768 + "…[truncated]",
+                   "3": "call [REDACTED:phone]"}
+    for s in experiment_spans(collector):
+        text = json.loads(s["attrs"]["gen_ai.output.messages"])[0]["parts"][0]["content"]
+        output = got[s["attrs"]["flashcat.dataset.item_id"][-1]]
+        assert text == (output if isinstance(output, str) else json.dumps(output, ensure_ascii=False))
+
+
+def test_reported_output_stays_valid_json(monkeypatch):
+    from flashcat import genai
+    from flashcat.genai.experiments._runner import _reported_output, _shorter_output
+
+    class Broken:
+        def __repr__(self):
+            raise RuntimeError("no repr")
+
+    monkeypatch.setitem(genai._state, "masking", None)
+    for value, want in (
+            (None, None), (5, 5), (False, False), (["a", {"b": 1.5}], ["a", {"b": 1.5}]), ('{"a": 1}', '{"a": 1}'),
+            ({"phone": 13800138000}, '{"phone": [REDACTED:phone]}'),  # Masking broke the JSON: the text goes out.
+            ({"score": float("nan")}, '{"score": NaN}'),
+            ({"a@b.com": 1, "c@d.com": 2}, '{"[REDACTED:email]": 1, "[REDACTED:email]": 2}'),  # Parsing would drop one.
+            ("half \ud83d", "half ?"), (Broken(), None)):
+        assert _reported_output(value) == want and type(_reported_output(value)) is type(want)
+    monkeypatch.setitem(genai._state, "masking", genai.MaskingConfig(truncate_bytes=4))
+    assert _reported_output("\u4e2d\u6587") == "\u4e2d…[truncated]"
+
+    assert _shorter_output("x" * 400 + "…[truncated]") == "x" * 200 + "…[truncated]"
+    assert _shorter_output({"k": "y" * 392}) == '{"k": "' + "y" * 193 + "…[truncated]"
+    assert _shorter_output("x" * 100) is None and _shorter_output(None) is None
+
+
+def test_an_output_over_the_platform_limit_is_cut_not_lost(platform):
+    platform.max_output = 1024
+    out, err = run_py(HEAD + """
+answers = {"q1": "short", "q2": "\u4e2d" * 5000, "q3": {"k": "y" * 3000}}
+res = fx.experiment("limits", lambda i, c: answers[i["question"]], fx.pull_dataset("order-regression"), mode="local").run()
+print("RESULT:" + json.dumps({"outputs": [r.output for r in res.rows]}))
+""", env_for(platform))
+    batches = [b["records"] for b in platform.bodies("experiment/record/add")]
+    assert [r["item_key"][-1] for r in batches[0]] == ["1", "2", "3"] and batches[0][0]["output"] == "short"
+    final = {r["item_key"][-1]: r for b in batches for r in b}
+    for key, head in (("2", "\u4e2d"), ("3", '{"k": "yyy')):
+        output = final[key]["output"]
+        assert output.startswith(head) and output.endswith("…[truncated]") and output.count("[truncated]") == 1
+        assert 512 < len(json.dumps(output, ensure_ascii=False).encode()) <= 1024
+    assert "1" not in [r["item_key"][-1] for b in batches[1:] for r in b]  # Only the rejected ones are sent again.
+    assert "rejected" not in err and "could not be reported" not in err
+    assert out["outputs"] == ["short", "\u4e2d" * 5000, {"k": "y" * 3000}]  # Rows keep the task's return value.
+
+
+@pytest.mark.parametrize("mode", [None, "inproc", "remote"])
+def test_a_partial_run_names_its_samples(platform, mode):
+    script = HEAD + """
+ds = fx.pull_dataset("order-regression")
+kw = {} if %r is None else {"mode": %r}
+def run(**args):
+    fx.experiment("part", lambda i, c: "x", ds, **kw).run(**args)
+run()
+run(sample_size=3)
+run(sample_size=2)
+ds.records = ds.records[1:]
+run()
+""" % (mode, mode)
+    run_py(script, env_for(platform))
+    keys = [f"it_{i:012x}" for i in range(1, 4)]
+    creates = platform.bodies("experiment/create")
+    assert ["item_keys" in c for c in creates] == [False, False, True, True]
+    assert [c["items"] for c in creates] == [3, 3, 2, 2]
+    assert creates[2]["item_keys"] == keys[:2] and creates[3]["item_keys"] == keys[1:]
+
+    platform.requests.clear()
+    platform.skipped = 1  # The platform left a sample out of the pull: a full run of what was pulled is partial too.
+    run_py(script, env_for(platform))
+    assert platform.bodies("experiment/create")[0]["item_keys"] == keys

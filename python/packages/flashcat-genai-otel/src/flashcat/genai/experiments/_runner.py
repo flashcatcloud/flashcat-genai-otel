@@ -27,8 +27,9 @@ from opentelemetry.trace import Status, StatusCode
 from opentelemetry.util.genai.types import InputMessage, OutputMessage
 from opentelemetry.util.genai.utils import gen_ai_json_dumps
 
-from .._processors import EXEC_ATTR, EXPERIMENT_ATTR, ITEM_ATTR, TRUNCATED_ATTR
-from .._semantics import INPUT_CHARS_ATTR, OUTPUT_CHARS_ATTR, _messages, experiment_scope
+from .._processors import EXEC_ATTR, EXPERIMENT_ATTR, ITEM_ATTR, TRUNCATED_ATTR, MaskingConfig, _truncate_utf8, mask_content
+from .._scores import _masking_rules
+from .._semantics import _TRUNCATED, INPUT_CHARS_ATTR, OUTPUT_CHARS_ATTR, _messages, _serialize_ex, experiment_scope
 from ..version import __version__
 from ._client import DEFAULT_TIMEOUT_S, EVALUATE_TIMEOUT_S, Client, ExperimentError, retryable
 from ._dataset import Dataset, Record
@@ -55,6 +56,7 @@ FLUSH_TIMEOUT_S = 10.0
 POLL_INTERVAL_S = 2.0
 EVAL_LIST_PAGE = 500
 MAX_PAGES_PER_POLL = 1000
+MIN_OUTPUT_CHARS = 100  # Always below the platform's size limit, whose lowest setting is 1024 bytes.
 TERMINAL = ("ok", "error", "skipped")
 # Where the application runs: in this process, or as a service the task calls, started locally or already online.
 INPROC = "inproc"
@@ -125,6 +127,45 @@ def _content_attrs(value: Any, output: bool) -> dict:
     return attrs
 
 
+def _json_object(pairs: list[tuple[str, Any]]) -> dict:
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("keys that masking made equal")
+    return dict(pairs)
+
+
+def _not_json(constant: str) -> Any:
+    raise ValueError(f"{constant} is not JSON")
+
+
+def _reported_output(value: Any) -> Any:
+    """The task's return value as it goes to the platform with the record: the text the experiment span records, cut and
+    masked by the same rules (contract §6), and a JSON value again when that text still is one."""
+    from .. import _state  # noqa: PLC0415
+
+    try:
+        text, cut = _serialize_ex(value)
+        text = text.encode("utf-8", "replace").decode("utf-8")  # Lone surrogates cannot be sent.
+        cfg = _state.get("masking") or MaskingConfig()
+        text, short = _truncate_utf8(mask_content(text, _masking_rules(cfg), cfg.scan_limit_bytes), cfg.truncate_bytes)
+    except Exception:  # noqa: BLE001  The span has no output either; the record still counts.
+        return None
+    if short:
+        return text + _TRUNCATED
+    if isinstance(value, str) or cut is not None:
+        return text
+    try:
+        return json.loads(text, object_pairs_hook=_json_object, parse_constant=_not_json)
+    except (ValueError, RecursionError):
+        return text
+
+
+def _shorter_output(output: Any) -> str | None:
+    """Half of a reported output, for a platform whose size limit is lower than the runner's. None: nothing left to cut."""
+    text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+    text = text.removesuffix(_TRUNCATED)
+    return text[:len(text) // 2] + _TRUNCATED if len(text) > MIN_OUTPUT_CHARS else None
+
+
 _NO_TRACING = ("tracing is not active, so experiment records would have no trace IDs: call genai.init() with the SDK "
                "enabled (unset FLASHCAT_DISABLED / OTEL_SDK_DISABLED)")
 
@@ -174,8 +215,11 @@ class _Reporter:
         self._warned: set[str] = set()
 
     def add(self, row: Row) -> None:
-        # The attempt is explicit, so that a resent batch never becomes the rerun of a record voided in the meantime.
-        run = {"attempt": ATTEMPT, "link": "mark"} if self._by_mark else {"trace_id": row.trace_id, "span_id": row.span_id}
+        run: dict[str, Any] = {"trace_id": row.trace_id, "span_id": row.span_id}
+        if self._by_mark:
+            # The attempt is explicit, so that a resent batch never becomes the rerun of a record voided in the meantime. The
+            # output is what the caller got; the record's runs may each have another one.
+            run = {"attempt": ATTEMPT, "link": "mark", "output": None if row.error else _reported_output(row.output)}
         self._pending.append({
             "item_key": row.item_key, "run_index": row.run_index, **run,
             "status": "error" if row.error else "ok", "error": row.error, "duration_ms": row.duration_ms,
@@ -201,11 +245,19 @@ class _Reporter:
                 continue
             finally:
                 self._last = time.monotonic()
+            again = []
             for r in dat.get("rejected") or []:
+                index = r.get("index")
+                if r.get("code") == "output_too_large" and isinstance(index, int) and 0 <= index < len(chunk):
+                    output = _shorter_output(chunk[index].get("output"))
+                    if output is not None:
+                        again.append({**chunk[index], "output": output})
+                        continue
                 self.failed += 1
                 self._warn(f"rejected:{r.get('code')}", "flashcat experiments: record rejected: %s: %s", r.get("code"), r.get("message"))
             for r in dat.get("scores_rejected") or []:
                 self._warn(f"score:{r.get('code')}", "flashcat experiments: evaluation result rejected: %s", r)
+            self._pending[:0] = again
 
     def _warn(self, key: str, msg: str, *args: Any) -> None:
         if key not in self._warned:
@@ -314,6 +366,9 @@ class Experiment:
         records = list(self.dataset.records[:sample_size] if sample_size else self.dataset.records)
         if not records:
             raise ExperimentError(f"dataset {self.dataset.name!r} has no records")
+        # Only part of the version runs: name the samples, so the platform can tell which records are missing.
+        partial = len(records) < max(self.dataset.total, len(self.dataset.records))
+        selected = {"item_keys": [r.item_key for r in records]} if partial else {}
 
         dat = client.call("experiment/create", {
             "app": self.dataset.app, "env": env, "dataset_id": self.dataset.id, "dataset_version": self.dataset.version,
@@ -321,7 +376,7 @@ class Experiment:
             "sdk": f"python/{__version__}", "runs": runs, "items": len(records),
             "evaluators": [{"name": n, "kind": "local", **declaration(fn)} for n, fn in self._local]
                           + [{"name": n, "kind": "platform"} for n in self._remote],
-            **self._registration,
+            **self._registration, **selected,
         }) or {}
         exp = dat.get("experiment") or {}
         try:

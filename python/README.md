@@ -186,6 +186,8 @@ exp.run(jobs=4)
   and call `genai.experiment_mark()` in the service.
 - Both work only inside the task. In evaluators and outside a run they return `{}` and `None`. The same goes for threads the
   task starts: call them before you hand over the work.
+- **The answer** the task returns is stored with the record, masked and cut like content on spans (`MaskingConfig` rules
+  included). `results.rows` keeps the original.
 - **Settings that are only recorded**, in every mode: `batch` names the experiments you run together, `baseline=True` marks
   the one the others are compared with, `declared` has the versions under test (`service_version`, `prompt_version`, `model`),
   which the platform checks against the runs, and `rule` is your decision rule.

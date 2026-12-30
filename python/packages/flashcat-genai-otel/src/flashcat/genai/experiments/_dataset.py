@@ -34,6 +34,7 @@ class Dataset:
     version: int
     records: list[Record] = field(default_factory=list)
     description: str = ""
+    total: int = 0  # Samples in this version on the platform. records can hold fewer; 0 when unknown.
 
     def __len__(self) -> int:
         return len(self.records)
@@ -76,7 +77,7 @@ def _pull(client: Client, app: str, name: str, version: int) -> Dataset:
         page += 1
     return Dataset(id=int(meta.get("id") or 0), app=str(meta.get("app") or app), name=str(meta.get("name") or name),
                    unit=str(meta.get("unit") or "run"), version=int(meta.get("version") or version), records=records,
-                   description=str(meta.get("description") or ""))
+                   description=str(meta.get("description") or ""), total=int(meta.get("items") or 0))
 
 
 def pull_dataset(name: str, version: int | None = None, app: str | None = None) -> Dataset:
