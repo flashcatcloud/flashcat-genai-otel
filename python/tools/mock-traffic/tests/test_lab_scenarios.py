@@ -108,6 +108,20 @@ def short_type(span):
     return t.rsplit(".", 1)[-1] if t else None
 
 
+def tool_failed(span) -> bool:
+    """A tool error as the exporter counts it: an ERROR span, or a normal span whose returned content reports a failure.
+
+    The exporter recognizes more shapes of the latter (genai/result_error.go); the lab tools only return {"success": false}.
+    """
+    if span["status"] == ERROR:
+        return True
+    try:
+        result = json.loads(span["attrs"].get("gen_ai.tool.call.result", ""))
+    except ValueError:
+        return False
+    return isinstance(result, dict) and result.get("success") is False
+
+
 def without_scores(expect: dict) -> dict:
     """expect without `scores`: scores are not spans, test_lab_scores.py checks them against what the receiver got."""
     return {k: v for k, v in expect.items() if k != "scores"}
@@ -131,11 +145,11 @@ def recount(spans) -> dict:
         "spans": len([s for s in spans if op(s) in ("invoke_agent", "chat", "embeddings", "execute_tool")]),
         "llm_calls": len(chats),
         "tool_calls": len(tools),
-        "tool_errors": sum(1 for t in tools if t["status"] == ERROR),
+        "tool_errors": sum(1 for t in tools if tool_failed(t)),
         "error_spans": sum(1 for s in spans if s["status"] == ERROR),
         "repeat_tool_calls": repeat,
         "repeat_tool": max(groups.items(), key=lambda kv: kv[1])[0][0] if repeat else "",
-        "retry_after_error": sum(1 for a, b in zip(tools, tools[1:]) if a["status"] == ERROR and b["attrs"]["gen_ai.tool.name"] == a["attrs"]["gen_ai.tool.name"]),
+        "retry_after_error": sum(1 for a, b in zip(tools, tools[1:]) if tool_failed(a) and b["attrs"]["gen_ai.tool.name"] == a["attrs"]["gen_ai.tool.name"]),
         "truncated_calls": sum(1 for c in chats if "length" in (c["attrs"].get("gen_ai.response.finish_reasons") or [])),
         "max_steps_exit": root_type == "GraphRecursionError",
         "root_status": "error" if root["status"] == ERROR else "ok",
