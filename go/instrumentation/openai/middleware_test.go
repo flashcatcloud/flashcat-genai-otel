@@ -219,6 +219,10 @@ func TestChatStreamingWithoutUsageRecordsNoTokens(t *testing.T) {
 
 func TestChatStreamEarlyClose(t *testing.T) {
 	h := newHarness(t, false)
+	// The server must still be mid-stream at Close. If it sends finish_reason or [DONE], one Read can deliver them together with
+	// the first chunk, and the response then counts as completed.
+	h.fake.chatSSE = sse(`data: {"id":"c","model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]}`)
+	h.fake.holdChat = true
 	stream := h.client.Chat.Completions.NewStreaming(context.Background(), chatParams())
 	if !stream.Next() {
 		t.Fatal("no first chunk")

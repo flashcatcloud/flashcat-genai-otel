@@ -20,6 +20,8 @@ type fakeOpenAI struct {
 	status int
 	// chatSSE overrides the entire SSE response for streaming chat requests.
 	chatSSE string
+	// holdChat keeps a streaming chat response open after its last event until the client disconnects.
+	holdChat bool
 }
 
 func newFakeOpenAI(t *testing.T) *fakeOpenAI {
@@ -94,7 +96,7 @@ func (f *fakeOpenAI) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	f.mu.Lock()
 	f.lastBody[r.URL.Path] = body
-	status, chatSSE := f.status, f.chatSSE
+	status, chatSSE, holdChat := f.status, f.chatSSE, f.holdChat
 	f.mu.Unlock()
 	var req struct {
 		Stream bool `json:"stream"`
@@ -117,6 +119,9 @@ func (f *fakeOpenAI) handle(w http.ResponseWriter, r *http.Request) {
 				chatSSE = chatStreamDefault
 			}
 			writeSSE(w, chatSSE)
+			if holdChat {
+				<-r.Context().Done()
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
