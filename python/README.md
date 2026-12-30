@@ -69,8 +69,8 @@ bad = [r for r in results.rows if r.evaluations["exact_match"].assessment == "fa
   out of production views, metrics and online evaluation. The experiment span always records the sample input and the
   task output (masked like content); spans inside the task follow `FLASHCAT_CAPTURE_CONTENT`, so set it to `span` to see
   every step. The runner's marks stay in the process: threads your application starts without passing the context, or
-  services the task calls, are not marked, which is why a non-production `FLASHCAT_ENVIRONMENT` is recommended. For an
-  experiment on a running service, see [Experiments on a running service](#experiments-on-a-running-service).
+  services the task calls, are not marked, which is why a non-production `FLASHCAT_ENVIRONMENT` is recommended. When the
+  application is a service that the task calls, see [Run it with the runner](#run-it-with-the-runner).
 - **Tools really run.** Point tools that write (orders, refunds, messages) at a test environment or replace them.
 - **Evaluators.** Local evaluators run in your process: `True` / `False` is pass / fail, a number is a score, a string
   is a label, and a dict or `fx.EvaluationResult` can combine `value` or `label` with `assessment` (`pass` / `fail`) and
@@ -83,6 +83,11 @@ bad = [r for r in results.rows if r.evaluations["exact_match"].assessment == "fa
   `results.wait_seconds` is how long the run waited); the platform keeps evaluating them and the experiment page fills
   them in. Summary evaluators take `(inputs, outputs, expected_outputs, evaluations)` and run once at the end, after
   the deferred results. Evaluators are skipped for records whose task failed.
+- **Evaluator declarations** (since 0.8.0). Say what a local evaluator's results mean, so the platform can tell better from
+  worse when it compares two experiments: `@fx.evaluator("root_cause", data_type="categorical", labels=[...])` with the
+  labels from worst to best, or `@fx.evaluator("steps", data_type="numeric", higher_is_better=False, min_delta=1)`, where
+  differences up to `min_delta` count as no change. `revision` is the version of your scoring criteria and `judge_model` the
+  model that judges. All are optional, and return values are read as before.
 - **Results.** `results.rows` has, per record, `item_key`, `run_index`, `trace_id`, `span_id`, `input`, `output`,
   `expected_output`, `evaluations` (name to `EvaluationResult`), `error` and `duration_ms`; `results.summary` is the
   platform's summary at finish, and `results.wait_seconds` / `results.unevaluated` describe the wait for deferred
@@ -147,4 +152,45 @@ with mark:
 `experiment_mark()` keeps the current span and `session()`. It never raises: with an invalid argument it writes no marks and
 logs a warning. Threads that do not get the context, in both ways, are not marked.
 
-See §11.8 of the contract for the exact rules.
+#### Run it with the runner
+
+Since 0.8.0, the runner can drive such an experiment: pass `mode`, and let the task call the service with
+`fx.mark_headers()`.
+
+```python
+import requests
+from flashcat.genai import experiments as fx
+
+def task(input_data, config):
+    r = requests.post("http://127.0.0.1:8080/ask", json=input_data, headers=fx.mark_headers(), timeout=300)
+    r.raise_for_status()                                            # raising marks the record as failed
+    return r.json()["answer"]
+
+@fx.evaluator("root_cause", data_type="categorical", revision="r1",
+              labels=[{"key": "wrong", "pass": False}, {"key": "partial", "pass": False}, {"key": "correct", "pass": True}])
+def root_cause(input_data, output_data, expected_output):
+    return judge(output_data, expected_output)                      # "wrong", "partial" or "correct"
+
+exp = fx.experiment("prompt-v2", task, fx.pull_dataset("order-regression", app="order-ops-agent"), evaluators=[root_cause],
+                    mode="local", batch="1230-prompt-v2", declared={"prompt_version": "triage@v2"})
+exp.run(jobs=4)
+```
+
+- **`mode`** says where the application runs: `"inproc"` in the task itself (the default), `"local"` as a service started for
+  the experiment, `"remote"` as a service that is already online. With the last two the platform finds a record's runs by
+  the marks instead of the experiment span's trace.
+- **`fx.mark_headers()`** returns the `baggage` header above and a `traceparent` that puts the service's spans under the
+  experiment span. Merge it with your own headers, and send it only to the service under test, never to a model provider.
+- **A service that does not take the marks from the headers**, such as a chat session: `m = fx.current_mark()` has
+  `m.experiment_id`, `m.item_key`, `m.exec` and `m.run_index`. Put the first three in the request that creates the session
+  and call `genai.experiment_mark()` in the service.
+- Both work only inside the task. In evaluators and outside a run they return `{}` and `None`. The same goes for threads the
+  task starts: call them before you hand over the work.
+- **Settings that are only recorded**, in every mode: `batch` names the experiments you run together, `baseline=True` marks
+  the one the others are compared with, `declared` has the versions under test (`service_version`, `prompt_version`, `model`),
+  which the platform checks against the runs, and `rule` is your decision rule.
+- **Environment.** `FLASHCAT_ENVIRONMENT` of the script is recorded as the experiment's environment, so set it to the
+  service's. The service's content follows its own `FLASHCAT_CAPTURE_CONTENT`. Try one sample first
+  (`run(sample_size=1)`) and check on the experiment page that the service's spans are there.
+
+See §11.8 and §11.9 of the contract for the exact rules.

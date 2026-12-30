@@ -774,8 +774,8 @@ def experiment_scope(experiment_id: str, item_key: str) -> Iterator[None]:
     """Private, for flashcat.genai.experiments: attach an empty context that carries only the experiment marks.
 
     Starting from an empty context makes the next span a new trace root, outside any span or session() around the caller.
-    ContextEnricher writes the marks on every span started inside (contract §11.1). Without an execution number, these runs
-    are found by trace ID.
+    ContextEnricher writes the marks on every span started inside (contract §11.1). There is no execution number among them:
+    in-process runs are found by trace ID, and for a running service the runner adds it around the task only.
     """
     ctx = otel_context.set_value(EXPERIMENT_KEY, str(experiment_id), otel_context.Context())
     ctx = otel_context.set_value(ITEM_KEY, str(item_key), ctx)

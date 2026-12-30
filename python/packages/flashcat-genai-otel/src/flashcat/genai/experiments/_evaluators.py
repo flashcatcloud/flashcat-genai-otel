@@ -6,11 +6,12 @@ import functools
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 ASSESSMENTS = ("", "pass", "fail")
 _NAME_RE = re.compile(r"[^a-z0-9_]")
 _NAME_ATTR = "__flashcat_evaluator_name__"
+_DECLARATION_ATTR = "__flashcat_evaluator_declaration__"
 
 
 @dataclass
@@ -50,8 +51,24 @@ class RemoteEvaluator:
         return f"RemoteEvaluator({self.name!r})"
 
 
-def evaluator(name: str | Callable) -> Callable:
-    """Give a local evaluator a display name: @fx.evaluator("answer_matches"). Without a name the function name is used."""
+def evaluator(name: str | Callable | None = None, *, data_type: str = "", higher_is_better: bool | None = None,
+              labels: Sequence[Mapping[str, Any]] = (), min_delta: float | None = None, revision: str = "",
+              judge_model: str = "") -> Callable:
+    """Give a local evaluator a display name: @fx.evaluator("answer_matches"). Without a name the function name is used.
+
+    The keyword arguments declare what its results mean, so the platform can tell better from worse when it compares two
+    experiments (contract §11.5). They do not change how return values are read:
+
+    - data_type: "boolean", "numeric" or "categorical".
+    - higher_is_better: the direction of a numeric result.
+    - labels: the labels of a categorical result from worst to best, as {"key": "wrong", "pass": False}. pass may be left out.
+    - min_delta: differences up to this size count as no change.
+    - revision, judge_model: the version of the scoring criteria and the model that judges. Results of different
+      revisions are not comparable.
+    """
+    declared = {k: v for k, v in (("data_type", data_type), ("higher_is_better", higher_is_better),
+                                  ("labels", _labels(labels)), ("min_delta", min_delta), ("revision", revision),
+                                  ("judge_model", judge_model)) if v not in (None, "", [])}
 
     def deco(fn: Callable, display: str | None) -> Callable:
         if not callable(fn):
@@ -62,13 +79,32 @@ def evaluator(name: str | Callable) -> Callable:
             return fn(*args, **kwargs)
 
         setattr(wrapper, _NAME_ATTR, display or getattr(fn, "__name__", None) or type(fn).__name__)
+        if declared:
+            setattr(wrapper, _DECLARATION_ATTR, declared)
         return wrapper
 
     if callable(name):
         return deco(name, None)
+    if name is None and declared:
+        return lambda fn: deco(fn, None)
     if not isinstance(name, str) or not name.strip():
         raise ValueError("evaluator() needs a non-empty name")
     return lambda fn: deco(fn, name.strip())
+
+
+def _labels(labels: Sequence[Mapping[str, Any]]) -> list[dict]:
+    out = []
+    for label in labels or ():
+        # The platform ignores keys it does not know, so a misspelled "pass" would be lost without a word.
+        if not isinstance(label, Mapping) or "key" not in label or not {"key", "pass"}.issuperset(label):
+            raise ValueError(f'labels take dicts such as {{"key": "wrong", "pass": False}}, got {label!r}')
+        out.append(dict(label))
+    return out
+
+
+def declaration(fn: Callable) -> dict:
+    """What evaluator() declared for this local evaluator, as experiment/create takes it. Empty without a declaration."""
+    return getattr(fn, _DECLARATION_ATTR, {})
 
 
 def normalize_name(name: str) -> str:

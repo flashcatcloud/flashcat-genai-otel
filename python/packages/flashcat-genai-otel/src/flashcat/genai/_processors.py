@@ -20,8 +20,8 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 CONV_KEY = otel_context.create_key("flashcat.conversation_id")
 USER_KEY = otel_context.create_key("flashcat.user_id")
 TAGS_KEY = otel_context.create_key("flashcat.tags")
-# Experiment marks (contract §11.1), set by the experiment runner (flashcat.genai.experiments, without an execution number)
-# and by experiment_mark().
+# Experiment marks (contract §11.1), set by the experiment runner (flashcat.genai.experiments; the execution number only
+# around the task of an experiment on a running service) and by experiment_mark().
 EXPERIMENT_KEY = otel_context.create_key("flashcat.experiment_id")
 ITEM_KEY = otel_context.create_key("flashcat.dataset_item_id")
 EXEC_KEY = otel_context.create_key("flashcat.experiment_exec")
@@ -208,7 +208,8 @@ class ContextEnricher(SpanProcessor):
             if parent_attrs:
                 conv = conv or parent_attrs.get("gen_ai.conversation.id")
                 user = user or parent_attrs.get("user.id")
-                # Marks in the context without an execution number come from the runner: do not complete them with the parent's.
+                # Marks in the context without an execution number come from the runner, which leaves it out on purpose: do
+                # not complete them with the parent's.
                 exec_no = exec_no or (None if exp else parent_attrs.get(EXEC_ATTR))
                 exp = exp or parent_attrs.get(EXPERIMENT_ATTR)
                 item = item or parent_attrs.get(ITEM_ATTR)

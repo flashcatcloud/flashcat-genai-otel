@@ -138,6 +138,17 @@ entry points only. Services that get the marks in another way, such as a chat se
 `with genai.experiment_mark("12", "it_000000000001", "2.1"):` around the work; the switch does not apply. See "Experiments on
 a running service" in `python/README.md`.
 
+Since 0.8.0, the runner can drive such an experiment: `fx.experiment(..., mode="local")` (or `"remote"`), with a task that
+sends the marks to the service:
+
+```python
+def task(input_data, config):
+    return requests.post(url, json=input_data, headers=fx.mark_headers(), timeout=300).json()["answer"]
+```
+
+`fx.current_mark()` gives the marks themselves. Local evaluators can declare their type, direction, labels, smallest
+meaningful difference, revision and judge model with `@fx.evaluator("name", data_type=..., ...)`.
+
 ## Versions, code location, truncation and model request headers
 
 | Setting | `init` argument | Environment variable | Compatible | Default |

@@ -2,6 +2,9 @@
 
 Each record runs inside an experiment span that is the root of a new trace. The span and every span started inside it
 carry flashcat.experiment.id and flashcat.dataset.item_id, which keep experiment runs out of production views.
+
+With mode "local" or "remote" the application is a running service and the task calls it (contract §11.9): the platform
+finds a record's runs by the marks instead of the experiment span's trace ID.
 """
 
 from __future__ import annotations
@@ -18,18 +21,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
+from opentelemetry import context as otel_context
 from opentelemetry import trace as trace_api
 from opentelemetry.trace import Status, StatusCode
 from opentelemetry.util.genai.types import InputMessage, OutputMessage
 from opentelemetry.util.genai.utils import gen_ai_json_dumps
 
-from .._processors import EXPERIMENT_ATTR, ITEM_ATTR, TRUNCATED_ATTR
+from .._processors import EXEC_ATTR, EXPERIMENT_ATTR, ITEM_ATTR, TRUNCATED_ATTR
 from .._semantics import INPUT_CHARS_ATTR, OUTPUT_CHARS_ATTR, _messages, experiment_scope
 from ..version import __version__
 from ._client import DEFAULT_TIMEOUT_S, EVALUATE_TIMEOUT_S, Client, ExperimentError, retryable
 from ._dataset import Dataset, Record
-from ._evaluators import (EvaluationResult, RemoteEvaluator, error_result, exception_text, from_platform, local_name,
-                          to_result)
+from ._evaluators import (EvaluationResult, RemoteEvaluator, declaration, error_result, exception_text, from_platform,
+                          local_name, to_result)
+from ._mark import ATTEMPT, new_mark, task_context
 
 logger = logging.getLogger("flashcat.genai.experiments")
 
@@ -51,6 +56,10 @@ POLL_INTERVAL_S = 2.0
 EVAL_LIST_PAGE = 500
 MAX_PAGES_PER_POLL = 1000
 TERMINAL = ("ok", "error", "skipped")
+# Where the application runs: in this process, or as a service the task calls, started locally or already online.
+INPROC = "inproc"
+MODES = (INPROC, "local", "remote")
+DECLARED_FIELDS = ("service_version", "prompt_version", "model")
 
 
 @dataclass
@@ -156,8 +165,8 @@ def _smaller_batch(e: ExperimentError, size: int) -> int:
 class _Reporter:
     """Collect finished records on the calling thread and send them in batches with experiment/record/add."""
 
-    def __init__(self, client: Client, experiment_id: int, local_names: Sequence[str]) -> None:
-        self._client, self._id, self._local = client, experiment_id, list(local_names)
+    def __init__(self, client: Client, experiment_id: int, local_names: Sequence[str], by_mark: bool = False) -> None:
+        self._client, self._id, self._local, self._by_mark = client, experiment_id, list(local_names), by_mark
         self._pending: list[dict] = []
         self._last = time.monotonic()
         self._batch = RECORD_BATCH  # Lowered when the platform answers batch_too_large with its record_batch_max.
@@ -165,8 +174,10 @@ class _Reporter:
         self._warned: set[str] = set()
 
     def add(self, row: Row) -> None:
+        # The attempt is explicit, so that a resent batch never becomes the rerun of a record voided in the meantime.
+        run = {"attempt": ATTEMPT, "link": "mark"} if self._by_mark else {"trace_id": row.trace_id, "span_id": row.span_id}
         self._pending.append({
-            "item_key": row.item_key, "run_index": row.run_index, "trace_id": row.trace_id, "span_id": row.span_id,
+            "item_key": row.item_key, "run_index": row.run_index, **run,
             "status": "error" if row.error else "ok", "error": row.error, "duration_ms": row.duration_ms,
             "evaluations": [] if row.error else [row.evaluations[n].to_record(n) for n in self._local if n in row.evaluations],
         })
@@ -207,7 +218,8 @@ class Experiment:
 
     def __init__(self, name: str, task: Callable, dataset: Dataset, evaluators: Sequence[Any] = (),
                  summary_evaluators: Sequence[Callable] = (), config: Mapping[str, Any] | None = None,
-                 description: str = "") -> None:
+                 description: str = "", *, mode: str | None = None, batch: str = "", baseline: bool = False,
+                 declared: Mapping[str, str] | None = None, rule: str = "") -> None:
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 128:
             raise ValueError("experiment name must be 1 to 128 characters")
         if not callable(task):
@@ -223,8 +235,20 @@ class Experiment:
             raise ValueError(f"config must be JSON-serializable: {e}") from None
         if size > MAX_CONFIG_BYTES:
             raise ValueError(f"config is {size} bytes; the platform keeps at most {MAX_CONFIG_BYTES}")
+        if mode is not None and mode not in MODES:
+            raise ValueError(f"mode must be one of {', '.join(MODES)}")
+        if declared is not None and not isinstance(declared, Mapping):
+            raise TypeError("declared must be a dict")
+        unknown = [str(k) for k in declared or {} if k not in DECLARED_FIELDS]
+        if unknown:
+            raise ValueError(f"declared takes {', '.join(DECLARED_FIELDS)}, not {', '.join(unknown)}")
         self.name, self.task, self.dataset, self.config = name.strip(), task, dataset, cfg
         self.description = description or ""
+        self.mode = mode or INPROC
+        self._by_mark = self.mode != INPROC  # The platform finds the runs by the marks, not by the experiment span's trace.
+        # Sent with experiment/create only when given; the platform has the defaults and checks the values.
+        self._registration = {k: v for k, v in (("mode", mode), ("batch", batch), ("baseline", bool(baseline)),
+                                                ("declared", dict(declared or {})), ("rule", rule)) if v}
         self._local: list[tuple[str, Callable]] = []
         self._remote: list[str] = []
         self._deferred: set[str] = set()  # Platform evaluators the platform runs after the run is stored (create's mode).
@@ -295,8 +319,9 @@ class Experiment:
             "app": self.dataset.app, "env": env, "dataset_id": self.dataset.id, "dataset_version": self.dataset.version,
             "name": self.name, "description": self.description, "config": self.config, "code_ref": _code_ref(),
             "sdk": f"python/{__version__}", "runs": runs, "items": len(records),
-            "evaluators": [{"name": n, "kind": "local"} for n, _ in self._local]
+            "evaluators": [{"name": n, "kind": "local", **declaration(fn)} for n, fn in self._local]
                           + [{"name": n, "kind": "platform"} for n in self._remote],
+            **self._registration,
         }) or {}
         exp = dat.get("experiment") or {}
         try:
@@ -335,19 +360,21 @@ class Experiment:
     def _warn_setup(self, hints: Sequence[Any], diag: Mapping[str, Any], settings: Any, env: str) -> None:
         for h in hints:
             logger.warning("flashcat experiments: %s", h)
-        if getattr(settings, "capture_content", False) is False:
+        # These two are about the application's own spans, which another process sends unless the mode is inproc.
+        if not self._by_mark and getattr(settings, "capture_content", False) is False:
             logger.warning("flashcat experiments: content capture is off (FLASHCAT_CAPTURE_CONTENT); the experiment span "
                            "keeps the sample input and the task output, but model and tool spans inside the task have no "
                            "content. Set FLASHCAT_CAPTURE_CONTENT=span to see every step%s",
                            "; deferred platform evaluators cannot read tool arguments and results either"
                            if self._deferred else "")
-        if env == "prod":
+        if not self._by_mark and env == "prod":
             logger.warning("flashcat experiments: FLASHCAT_ENVIRONMENT is prod; spans the experiment marks cannot reach "
                            "(threads started by the application without its context) would count as production traffic. "
                            "Use a non-production environment name for experiments")
         if not diag.get("enabled"):
             logger.warning("flashcat experiments: span export is not enabled (check FLASHCAT_ENDPOINT and FLASHCAT_API_KEY); "
-                           "the experiment page will have results but no traces")
+                           "the experiment page will have results but %s",
+                           "no experiment spans, only the service's own" if self._by_mark else "no traces")
         service = diag.get("service_name")
         if service and service != self.dataset.app:
             logger.warning("flashcat experiments: the dataset belongs to %r but spans are sent as %r", self.dataset.app, service)
@@ -356,7 +383,7 @@ class Experiment:
                      raise_errors: bool) -> tuple[list[Row], BaseException | None, int]:
         units = [(rec, i) for rec in records for i in range(1, runs + 1)]
         rows: list[Row | None] = [None] * len(units)
-        reporter = _Reporter(client, self.id or 0, [n for n, _ in self._local])
+        reporter = _Reporter(client, self.id or 0, [n for n, _ in self._local], self._by_mark)
         aborted: BaseException | None = None
 
         def done(idx: int, row: Row, exc: BaseException | None) -> bool:
@@ -396,6 +423,9 @@ class Experiment:
             KIND_ATTR: "experiment", EXPERIMENT_ATTR: exp_id, ITEM_ATTR: rec.item_key, RUN_INDEX_ATTR: run_index,
             EXPERIMENT_NAME_ATTR: self.name, DATASET_NAME_ATTR: self.dataset.name,
         }
+        mark = new_mark(exp_id, rec.item_key, run_index)
+        if self._by_mark:
+            attrs[EXEC_ATTR] = mark.exec
         try:
             attrs.update(_content_attrs(rec.input, output=False))
         except Exception:  # noqa: BLE001
@@ -408,6 +438,7 @@ class Experiment:
                 sc = span.get_span_context()
                 if not sc.is_valid:  # A no-op tracer: the record would have no trace to attach its results to.
                     raise ExperimentError(_NO_TRACING)
+                token = otel_context.attach(task_context(mark, sc, self._by_mark))
                 started = time.perf_counter()
                 try:
                     out = self.task(rec.input) if self._one_arg_task else self.task(rec.input, self.config)
@@ -416,6 +447,8 @@ class Experiment:
                     exc, error = e, exception_text(e)
                     span.record_exception(e)
                     span.set_status(Status(StatusCode.ERROR, error))
+                finally:
+                    otel_context.detach(token)
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 if exc is None:
                     try:
@@ -426,7 +459,8 @@ class Experiment:
                       span_id=format(sc.span_id, "016x"), input=rec.input, output=output,
                       expected_output=rec.expected_output, error=error, duration_ms=duration_ms)
             # Evaluators run after the experiment span ends, still under the marks: any span they start (a model call
-            # made by an evaluator) is a separate trace that stays out of production views.
+            # made by an evaluator) is a separate trace that stays out of production views. It has no execution number in
+            # any mode, so its cost is never counted as the tested run's.
             row.evaluations = self._evaluate(row) if exc is None else {
                 n: EvaluationResult(status="skipped", status_reason="task_error") for n in self._names()}
         return row, exc
@@ -448,9 +482,9 @@ class Experiment:
                     out[name] = EvaluationResult(status="pending")
                     continue
                 try:
+                    run = {"attempt": ATTEMPT} if self._by_mark else {"trace_id": row.trace_id, "span_id": row.span_id}
                     dat = self._client.call("experiment/evaluate", {
-                        "experiment_id": self.id, "item_key": row.item_key, "run_index": row.run_index,
-                        "trace_id": row.trace_id, "span_id": row.span_id, "evaluator": name,
+                        "experiment_id": self.id, "item_key": row.item_key, "run_index": row.run_index, **run, "evaluator": name,
                         "input": row.input, "output": row.output,
                     }, timeout=EVALUATE_TIMEOUT_S) or {}
                     out[name] = from_platform(dat.get("score") or {})
@@ -648,10 +682,19 @@ def _warn_once(key: str, msg: str, *args: Any) -> None:
 
 def experiment(name: str, task: Callable, dataset: Dataset, evaluators: Sequence[Any] = (),
                summary_evaluators: Sequence[Callable] = (), config: Mapping[str, Any] | None = None,
-               description: str = "") -> Experiment:
+               description: str = "", *, mode: str | None = None, batch: str = "", baseline: bool = False,
+               declared: Mapping[str, str] | None = None, rule: str = "") -> Experiment:
     """Define an experiment: task(input_data, config) -> output, local evaluator functions
-    fn(input_data, output_data, expected_output) and RemoteEvaluator("name") for platform evaluators."""
-    return Experiment(name, task, dataset, evaluators, summary_evaluators, config, description)
+    fn(input_data, output_data, expected_output) and RemoteEvaluator("name") for platform evaluators.
+
+    mode says where the application runs: "inproc" (the default) in the task itself, "local" as a service started for the
+    experiment, "remote" as a service that is already online. With the last two the task calls the service with
+    mark_headers() or current_mark(). batch names the experiments run together and baseline marks the one the others are
+    compared with. declared holds the versions under test (service_version, prompt_version, model), which the platform
+    checks against the runs. rule is the decision rule, set before the results are known.
+    """
+    return Experiment(name, task, dataset, evaluators, summary_evaluators, config, description, mode=mode, batch=batch,
+                      baseline=baseline, declared=declared, rule=rule)
 
 
 __all__ = ["Experiment", "ExperimentResults", "Row", "experiment", "format_summary"]

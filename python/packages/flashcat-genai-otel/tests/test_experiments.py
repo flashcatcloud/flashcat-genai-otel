@@ -1,6 +1,6 @@
 """Experiment runner and experiment marks (contract §11): protocol against a fake platform, marks under concurrency,
-task errors, content on the experiment span, datasets, return value mapping, the HTTP retry rules and deferred
-platform evaluators."""
+task errors, content on the experiment span, datasets, return value mapping, the HTTP retry rules, deferred platform
+evaluators and experiments on a running service."""
 
 from __future__ import annotations
 
@@ -390,8 +390,8 @@ print("RESULT:" + json.dumps({"spans": spans, "errors": [r.error for r in res.ro
 
 
 def test_runner_spans_carry_no_execution_number(platform, collector):
-    """Records of the runner are found by trace ID, so their spans keep two marks, whatever marks surround the run and
-    with FLASHCAT_ACCEPT_EXPERIMENT on."""
+    """Records of an in-process experiment are found by trace ID, so their spans keep two marks, whatever marks surround the
+    run and with FLASHCAT_ACCEPT_EXPERIMENT on."""
     run_py("""
 from flashcat import genai
 genai.init(service_name="order-ops-agent", metrics=False, instrumentations=[])
@@ -1064,3 +1064,223 @@ def test_from_platform_keeps_pending():
     assert (r.status, r.error) == ("pending", "")
     r = from_platform({"status": "error", "status_reason": "run_not_found"})
     assert (r.status, r.error, r.status_reason) == ("error", "run_not_found", "run_not_found")
+
+
+# ---------------------------------------------------------------------------
+# Experiments on a running service (contract §11.9): what each mode reports, the task's marks, evaluator declarations
+# ---------------------------------------------------------------------------
+
+EXEC = "flashcat.experiment.exec"
+EXPERIMENT_SPAN_ATTRS = {"flashcat.span.kind", "flashcat.experiment.id", "flashcat.dataset.item_id", "flashcat.experiment.run_index",
+                         "flashcat.experiment.name", "flashcat.dataset.name", "gen_ai.input.messages", "gen_ai.output.messages",
+                         "flashcat.genai.root"}
+TRACE_RECORD = {"item_key", "run_index", "trace_id", "span_id", "status", "error", "duration_ms", "evaluations"}
+TRACE_EVALUATE = {"experiment_id", "item_key", "run_index", "trace_id", "span_id", "evaluator", "input", "output"}
+CREATE = {"app", "env", "dataset_id", "dataset_version", "name", "description", "config", "code_ref", "sdk", "runs", "items",
+          "evaluators"}
+
+MODE_SCRIPT = HEAD + rows_out() + """
+from opentelemetry import trace
+tr = trace.get_tracer("app")
+MODE = %r
+
+def task(input_data, config):
+    with tr.start_as_current_span("call-service"):
+        if input_data["question"] == "q3":
+            raise ValueError("boom")
+        return "a" + input_data["question"][1:]
+
+def judge(input_data, output_data, expected_output):
+    with tr.start_as_current_span("judge-call"):
+        return output_data == expected_output
+
+exp = fx.experiment(name="modes", task=task, dataset=fx.pull_dataset("order-regression"),
+                    evaluators=[judge, fx.RemoteEvaluator("answer_relevance"), fx.RemoteEvaluator("tool_selection")],
+                    **({} if MODE is None else {"mode": MODE}))
+_runner.POLL_INTERVAL_S = 0.01
+res = exp.run(runs=2, jobs=2)
+genai.flush()
+print("RESULT:" + json.dumps({"rows": rows(res)}))
+"""
+
+
+@pytest.mark.parametrize("mode", [None, "inproc", "local", "remote"])
+def test_what_each_mode_reports(platform, collector, mode):
+    platform.deferred = {"tool_selection"}
+    platform.on_eval_list = lambda fp, n: fp.finish_tasks("ok", *range(1, 10))
+    out, err = run_py(MODE_SCRIPT % (mode,), env_for(platform, collector, FLASHCAT_ENVIRONMENT="prod"))
+    by_mark = mode in ("local", "remote")
+
+    create = platform.bodies("experiment/create")[0]
+    assert set(create) == CREATE | (set() if mode is None else {"mode"}) and create.get("mode") == mode
+    assert create["evaluators"] == [{"name": "judge", "kind": "local"}, {"name": "answer_relevance", "kind": "platform"},
+                                    {"name": "tool_selection", "kind": "platform"}]
+
+    records = [r for b in platform.bodies("experiment/record/add") for r in b["records"]]
+    evaluates = platform.bodies("experiment/evaluate")
+    assert len(records) == 6 and len(evaluates) == 4
+    for r in records:
+        if by_mark:
+            assert set(r) == TRACE_RECORD - {"trace_id", "span_id"} | {"attempt", "link"}
+            assert (r["attempt"], r["link"]) == (1, "mark")
+        else:
+            assert set(r) == TRACE_RECORD
+    for b in evaluates:
+        if by_mark:
+            assert set(b) == TRACE_EVALUATE - {"trace_id", "span_id"} | {"attempt"} and b["attempt"] == 1
+        else:
+            assert set(b) == TRACE_EVALUATE
+
+    spans = experiment_spans(collector)
+    traces = {s["trace_id"]: s for s in spans}
+    assert len(spans) == 6 and {r["trace_id"] for r in out["rows"]} == set(traces)  # Rows keep the experiment span's IDs.
+    for s in spans:
+        a = s["attrs"]
+        failed = a["flashcat.dataset.item_id"] == "it_000000000003"
+        assert set(a) == EXPERIMENT_SPAN_ATTRS - ({"gen_ai.output.messages"} if failed else set()) | ({EXEC} if by_mark else set())
+        assert a.get(EXEC) == (f"{a['flashcat.experiment.run_index']}.1" if by_mark else None)
+    calls = [s for s in collector.spans() if s["name"] == "call-service"]
+    judges = [s for s in collector.spans() if s["name"] == "judge-call"]
+    assert len(calls) == 6 and len(judges) == 4
+    for s in calls:
+        root = traces[s["trace_id"]]
+        want = {k: root["attrs"][k] for k in ("flashcat.experiment.id", "flashcat.dataset.item_id", EXEC) if k in root["attrs"]}
+        assert s["attrs"] == want
+    for s in judges:  # In every mode: marked, but not as part of the tested run.
+        assert s["trace_id"] not in traces and set(s["attrs"]) == {"flashcat.experiment.id", "flashcat.dataset.item_id"}
+
+    assert all(r["evals"]["tool_selection"]["status"] == "ok" for r in out["rows"] if not r["error"])  # Deferred still work.
+    # The warnings about the application's own spans apply only when it runs in this process.
+    assert ("content capture is off" in err, "FLASHCAT_ENVIRONMENT is prod" in err) == (not by_mark, not by_mark)
+
+
+@pytest.mark.parametrize("mode", [None, "remote"])
+def test_marks_inside_and_outside_the_task(platform, collector, mode):
+    out, _ = run_py(HEAD + """
+import asyncio, dataclasses
+from opentelemetry import trace
+tr = trace.get_tracer("app")
+MODE = %r
+
+def look():
+    m = fx.current_mark()
+    return {"mark": dataclasses.asdict(m) if m else None, "headers": fx.mark_headers()}
+
+seen, outside = [], [look()]
+
+async def task(input_data, config):
+    with tr.start_as_current_span("nested"):  # The headers name the experiment span, whatever span is current.
+        await asyncio.sleep(0.01)
+        thread = []
+        t = threading.Thread(target=lambda: thread.append(look()))
+        t.start(); t.join()
+        outside.extend(thread)
+        seen.append({**look(), "trace": format(trace.get_current_span().get_span_context().trace_id, "032x")})
+        with genai.experiment_mark("99", "it_other", "3.3"):
+            assert fx.current_mark().experiment_id == "12"  # The runner's, not the one the task entered for its own spans.
+    if input_data["question"] == "q3":
+        raise ValueError("boom")
+    return "ok"
+
+def judge(input_data, output_data, expected_output):
+    outside.append(look())
+    return True
+
+def overall(*args):
+    outside.append(look())
+    return True
+
+fx.experiment(name="marks", task=task, dataset=fx.pull_dataset("order-regression"), evaluators=[judge],
+              summary_evaluators=[overall], mode=MODE).run(runs=2, jobs=4)
+outside.append(look())
+genai.flush()
+print("RESULT:" + json.dumps({"seen": seen, "outside": outside}))
+""" % (mode,), env_for(platform, collector))
+    # Before, in threads without the context (6), in evaluators (4), in the summary evaluator, after.
+    assert out["outside"] == [{"mark": None, "headers": {}}] * 13
+    spans = {s["trace_id"]: s for s in experiment_spans(collector)}
+    assert len(out["seen"]) == 6
+    for x in out["seen"]:
+        s = spans[x["trace"]]
+        item, run = s["attrs"]["flashcat.dataset.item_id"], s["attrs"]["flashcat.experiment.run_index"]
+        assert x["mark"] == {"experiment_id": "12", "item_key": item, "exec": f"{run}.1", "run_index": run}
+        # The same baggage value as `flashcat_exp.py mark --format baggage` prints.
+        assert set(x["headers"]) == {"baggage", "traceparent"}
+        assert x["headers"]["baggage"] == f"flashcat.experiment.id=12,flashcat.dataset.item_id={item},flashcat.experiment.exec={run}.1"
+        parent, _, flags = x["headers"]["traceparent"].rpartition("-")
+        assert parent == f"00-{s['trace_id']}-{s['span_id']}" and int(flags, 16) & 1  # Sampled.
+
+
+def test_a_service_takes_the_marks_from_the_headers():
+    from opentelemetry import context as otel_context
+    from opentelemetry import propagate, trace
+    from opentelemetry.trace import SpanContext, TraceFlags
+
+    from flashcat.genai._processors import baggage_marks
+    from flashcat.genai.experiments import _mark
+
+    sc = SpanContext(trace_id=0xabc, span_id=0xdef, is_remote=False, trace_flags=TraceFlags(1))
+    token = otel_context.attach(_mark.task_context(_mark.new_mark("12", "it_000000000001", 2), sc, True))
+    try:
+        headers = _mark.mark_headers()
+    finally:
+        otel_context.detach(token)
+    ctx = propagate.extract(headers, context=otel_context.Context())
+    assert baggage_marks(ctx) == ("12", "it_000000000001", "2.1")
+    parent = trace.get_current_span(ctx).get_span_context()
+    assert (parent.trace_id, parent.span_id, parent.is_remote, parent.trace_flags) == (0xabc, 0xdef, True, 1)
+
+
+def test_registration_and_evaluator_declarations_go_to_create(platform):
+    labels = [{"key": "wrong", "pass": False}, {"key": "partial"}, {"key": "correct", "pass": True}]
+    run_py(HEAD + """
+@fx.evaluator("Root Cause", data_type="categorical", labels=%r, revision="r1", judge_model="judge-1")
+def root_cause(i, o, e):
+    return "correct"
+
+@fx.evaluator(data_type="numeric", higher_is_better=False, min_delta=0.05)
+def steps(i, o, e):
+    return 3
+
+@fx.evaluator("plain")
+def undeclared(i, o, e):
+    return True
+
+fx.experiment("prompt-v2", lambda i, c: "x", fx.pull_dataset("order-regression"), [root_cause, steps, undeclared],
+              mode="remote", batch="1230-prompt-v2", baseline=True, declared={"prompt_version": "triage@v2", "model": "m1"},
+              rule="correct up, no regressions").run()
+""" % (labels,), env_for(platform))
+    create = platform.bodies("experiment/create")[0]
+    assert {k: v for k, v in create.items() if k not in CREATE} == {
+        "mode": "remote", "batch": "1230-prompt-v2", "baseline": True, "rule": "correct up, no regressions",
+        "declared": {"prompt_version": "triage@v2", "model": "m1"}}
+    assert create["evaluators"] == [
+        {"name": "root_cause", "kind": "local", "data_type": "categorical", "labels": labels, "revision": "r1", "judge_model": "judge-1"},
+        {"name": "steps", "kind": "local", "data_type": "numeric", "higher_is_better": False, "min_delta": 0.05},
+        {"name": "plain", "kind": "local"}]
+    # Declarations do not change how results are reported.
+    evaluations = platform.bodies("experiment/record/add")[0]["records"][0]["evaluations"]
+    assert [(e["name"], e["data_type"], e["value"], e["label"], e["assessment"]) for e in evaluations] == [
+        ("root_cause", "categorical", None, "correct", ""), ("steps", "numeric", 3, "", ""), ("plain", "boolean", True, "", "pass")]
+
+
+def test_mode_and_declaration_validation():
+    from flashcat.genai import experiments as fx
+
+    def define(**kw):
+        return fx.experiment(name="x", task=lambda i, c: i, dataset=_local_dataset(), **kw)
+
+    assert define().mode == "inproc" and define(mode="local").mode == "local"
+    for mode in ("linked", "online", ""):  # linked experiments have no runner: their runs are already done.
+        with pytest.raises(ValueError, match="inproc, local, remote"):
+            define(mode=mode)
+    with pytest.raises(ValueError, match="service"):
+        define(declared={"service": "v2"})
+    with pytest.raises(TypeError, match="declared"):
+        define(declared="v2")
+    for labels in (["wrong"], [{"pass": True}], [{"key": "wrong", "passed": False}]):
+        with pytest.raises(ValueError, match="labels"):
+            fx.evaluator("judge", labels=labels)
+    for name in ("", None, 3):
+        with pytest.raises(ValueError, match="non-empty name"):
+            fx.evaluator(name)
